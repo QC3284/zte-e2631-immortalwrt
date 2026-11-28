@@ -952,8 +952,8 @@ web console/env 对齐/池规则）与页面 v3.1 合计 +18,544 B，第四次�
 硬上限 653,312 − 193,312 headroom 的算法见 §4 item 3/26）；0060/0061 的修复（构造器与键名副本）实测 +728 B，
 第五次统一构建（t92e，run 46136469366）时 `u-boot.bin` 417,752 B（≤ 460,000，余量 42,248 B，比 v3 基线高 12,384 B）；
 0062-0064（task-99 三项修复）实测 +888 B，第六次统一构建（t92f，run 46145688356）最终 `u-boot.bin` 418,640 B
-（≤ 460,000，余量 41,360 B，比 v3 基线高 13,272 B）；0065/0066（task-100）的净增量待第七次统一构建
-（task-92）测量，门禁按 460,000 B 与 193,312 B headroom 不变。零写入验收顺序：先只读 `/sysinfo`、`/log`、`/integrity` 与五个小分区备份，再跑 `validate` 负例；
+（≤ 460,000，余量 41,360 B，比 v3 基线高 13,272 B）；0065/0066（task-100）实测 +336 B，第七次统一构建（t92g，run 46174142892）最终 `u-boot.bin` 418,976 B
+（≤ 460,000，余量 41,024 B，比 v3 基线高 13,608 B；门禁按 460,000 B 与 193,312 B headroom 不变）。零写入验收顺序：先只读 `/sysinfo`、`/log`、`/integrity` 与五个小分区备份，再跑 `validate` 负例；
 `/reboot` 与整槽备份放在用户批准的真机会话里最后一次做，不要在写任务进行中触发。
 ### E4 v3.1 上游对齐服务（0055-0059，task-97；零写入优先）
 
@@ -1620,5 +1620,16 @@ bit4 = mesh，低电平=按下），只采用进入函数时已经按下的键�
   时钟状态（pinmux/GPIO 每次 boot 重放；`e2631netstart.h` 纯决策 helper），0066 在编程过时钟树后让以太网 start 先
   `phy_reset()` 再自协商（`e2631_net_refclk_reprogrammed()`）。66 patches / tree
   `c910cd5c3fca4e6e9408b15de1fb76b9688ab4a0`；fixture netstart 13 + task-100 契约 25；checkpatch 0065/0066 各 0/0；
-  构建由 task-92 第七次统一构建执行，真机 t92g 零写复测待 verify-docs。证据
+  t92g 统一构建 run `46174142892`（`u-boot.bin` 418,976 B；fixture netstart 13 / task-100 契约 25 全过，checkpatch 0/0）已执行；真机零写复测待 verify-docs。证据
   [evidence/uboot-coldrescue-net-t92f-20261128.md](../evidence/uboot-coldrescue-net-t92f-20261128.md)。
+- 2026-11-28（task-92 t92g，第七次统一构建）：run `46174142892`（head `22fedb7`，66 patches）32/32 步绿。
+  `u-boot.bin` **418,976 B** sha256 `a333b3c88a1b52ab160b432bfb1a9bf7c2c600ca20f0d2134c1f75e453feb4d8`
+  crc32 `39c172b7`（≤ 460,000，余量 41,024 B；比 t92f +336 B）；`mtd0.bin` 655,360 B sha256
+  `d39da12d89a1a3675bd77b03e2ff9eda0a2d160cc9d991aacaac6c848efb924a` crc32 `e32497ef`；装配后首 0x800 sha256
+  `a2e4680b…`；env 块 `6eee153b…`、`.config` `0670a0aa…` 未变；banner `U-Boot 2027.01-rc2-gea97ccc6f949`；
+  页面 gzip 31,518 B（≤ 32,768）。fixture：slot core 52 / DHCP pool 18 / DNS 35 / env align 13 / env candidate 65 /
+  env tweak 27 / telnetd line 8 / refclk state 11 / task-99 契约 15 / **netstart 13** / **task-100 契约 25** /
+  web console 13 / console query 14 / page stream 17；writer sites 9、checkpatch 0E/0W；artifact
+  `e2631-uboot-46174142892`（id 15274973150，13 文件 `sha256sum -c` 全过）。
+  首次 run `46173316366` 因 PHY 门禁 awk 锚点（`^int` vs `static int`）失败，修复 `22fedb7` 后重跑；无 Release/tag、无设备动作。
+  证据 [evidence/uboot-coldrescue-net-t92f-20261128.md](../evidence/uboot-coldrescue-net-t92f-20261128.md) §8。

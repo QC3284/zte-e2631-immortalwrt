@@ -1,5 +1,7 @@
 # t92f 冷救援网络失效与 0065/0066 修复（task-100）
 
+状态：代码已提交（kit `99a0044`，gate 锚点修复 `22fedb7`）；t92g 统一构建 run `46174142892` 已绿（身份见 §8），真机零写复测待 verify-docs。
+
 ## 0. 结论
 
 t92f 零写门禁的冷救援失败不是 task-99 里“0063 的时钟检测误命中、跳过数据通路初始化”那条假设：串口里既没有
@@ -121,3 +123,27 @@ PHY 仍可能报告那条旧 link（t92f 的 `lan1 up` 来自 `phy_startup()` �
 - 若 t92g 仍失败，仍需按 §6 取证：stale PHY link 只是当前最符合证据的解释，尚未被设备侧寄存器直接证实。
 - Ctrl-C/serialhub 无回显与主循环卡死两种解释未分；蓝灯心跳是区分它们的最低成本证据。
 - 本任务不包含设备动作；t92g 由 verify-docs 在用户批准后执行。
+
+## 8. t92g 统一构建（run 46174142892）
+
+- 触发：`uboot-build.yml` workflow_dispatch（kit head `22fedb7`，66 patches，`checkpatch=true`），
+  2026-11-28T18:07:40Z 起，构建 2m8s，32/32 步 + 2 个收尾步 SUCCESS。
+- 构建链修正：首次 t92g run `46173316366`（head `99a0044`）在验收门禁失败——新加的 PHY-reset 门禁用
+  `awk '/^int zx279128s_eth_start\(/` 限定函数范围，而该函数定义为 `static int`（pinned 源第 729 行），
+  awk 区间永远为空。修复 `22fedb7`（工作流锚点改 `^static int`，checker 增 1 项断言）后重跑；两次 run 的
+  编译与 22 个 fixture 全绿，问题只在该门禁锚点。
+- 身份：banner `U-Boot 2027.01-rc2-gea97ccc6f949`；`u-boot.bin` **418,976 B**（比 t92f 418,640 B 多 336 B）
+  sha256 `a333b3c88a1b52ab160b432bfb1a9bf7c2c600ca20f0d2134c1f75e453feb4d8` crc32 `39c172b7`；
+  `mtd0.bin` 655,360 B sha256 `d39da12d89a1a3675bd77b03e2ff9eda0a2d160cc9d991aacaac6c848efb924a`
+  crc32 `e32497ef`；装配后首 0x800 sha256 `a2e4680bb5635e95f49233d4cae657c9bac193de277fe0e22654036774a743e5`；
+  env 块 `6eee153b…` 与 `.config` `0670a0aa…` 未变；entry `0x47f00000`；post-am tree `c910cd5c…`；
+  页面未改动（raw 113,057 / gzip 31,518 / sha256 `e452fb02…`）。
+- 尺寸：418,976 ≤ 460,000（余量 41,024 B；比 v3 基线 405,368 B 高 13,608 B；硬上限余量 234,336 B / 35.87%）。
+- 门禁实测：fixture 全 PASS——slot core 52、DHCP pool 18、DNS 35、env align 13、env candidate 65、env tweak 27、
+  telnetd line 8、refclk state 11、task-99 契约 15、**netstart 13**、**task-100 契约 25**、web console 13、
+  console query 14、page stream 17（8 chunks）；task-100 gate（pinmux 每次重放 + 编程过时钟后 PHY reset）、
+  E4 v3 rescue gate、self-check、size gate、D-U1 全绿；`mtd writer sites: 9`；`command set: mii reclaimed`；
+  `checkpatch: errors=0 warnings=0`（66 patches）。
+- 产物：artifact `e2631-uboot-46174142892`（id `15274973150`，zip 594,516 B，13 文件 `sha256sum -c` 全过）；
+  归档 `/home/qc233/zte/e2631-t5-artifacts/t92g-46174142892/`（files/、logs/run.log、artifact-id.txt）。
+- 边界：无 Release/tag、无 firmware.yml dispatch、kit main 未动、真机未碰；真机 t92g 零写复测（§6）交 verify-docs。
