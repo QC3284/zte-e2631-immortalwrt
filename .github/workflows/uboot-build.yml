@@ -653,7 +653,7 @@ jobs:
           grep -q 'e2631_net_refclk_reprogrammed' board/zte/zxhn-e2631/e2631net.c
           grep -q 'e2631_net_refclk_reprogrammed' drivers/net/zx279128s_eth.c
           grep -q 'phy_reset(phydev);' drivers/net/zx279128s_eth.c
-          if ! awk '/^int zx279128s_eth_start\(/,/^}/' drivers/net/zx279128s_eth.c | grep -q 'PHY reset after the reference clock programming'; then
+          if ! awk '/^static int zx279128s_eth_start\(/,/^}/' drivers/net/zx279128s_eth.c | grep -q 'PHY reset after the reference clock programming'; then
             echo "::error::the Ethernet start does not reset the PHY after the clock programming"
             exit 1
           fi

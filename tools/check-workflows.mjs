@@ -583,6 +583,7 @@ ok('the task-100 cold-rescue network fixes stay pinned',
   ['e2631_netstart_plan_make', 'refclk_programmed = true;', 'phy_reset(phydev);']
     .every((s) => has(UBOOT_WF, s)) &&
   has(UBOOT_WF, 'PHY reset after the reference clock programming') &&
+  has(UBOOT_WF, '^static int zx279128s_eth_start') &&
   ['netstart_test.c', 'task100_contract_test.sh']
     .every((f) => fs.existsSync(path.join(REPO, 'uboot-port/tests', f))));
 ok('UBOOT-INFO records the E4 v3 budget and the final size chain',
