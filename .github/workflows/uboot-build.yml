@@ -314,6 +314,29 @@ jobs:
           sh "$GITHUB_WORKSPACE/uboot-port/tests/task99_contract_test.sh" "$UBOOT_DIR" \
             | tee "$RUNNER_TEMP/task99-contract.out"
           grep -q 'task-99 contract fixture: PASS' "$RUNNER_TEMP/task99-contract.out"
+      - name: Compile and run the network start fixture
+        # task-100: the t92f cold rescue lost the lan1 data path after the
+        # clock tree was reprogrammed under a PHY that still reported the
+        # previous owner's link.  The pin mux is board state and always runs;
+        # the clock programming and the PHY reset move together.
+        run: |
+          set -euo pipefail
+          gcc -std=gnu11 -Wall -Wextra -Werror \
+            -I "$UBOOT_DIR/board/zte/zxhn-e2631" \
+            "$GITHUB_WORKSPACE/uboot-port/tests/netstart_test.c" \
+            -o "$RUNNER_TEMP/netstart-test"
+          "$RUNNER_TEMP/netstart-test" | tee "$RUNNER_TEMP/netstart-test.out"
+          grep -q 'network start fixture: PASS' "$RUNNER_TEMP/netstart-test.out"
+      - name: Run the task-100 source contract fixture
+        # task-100: the parts that cannot be linked host-side are pinned by a
+        # source contract: the plan forces the pin mux, the PHY is reset when
+        # this boot programmed the clock tree, and the reset runs before
+        # phy_startup().
+        run: |
+          set -euo pipefail
+          sh "$GITHUB_WORKSPACE/uboot-port/tests/task100_contract_test.sh" "$UBOOT_DIR" \
+            | tee "$RUNNER_TEMP/task100-contract.out"
+          grep -q 'task-100 contract fixture: PASS' "$RUNNER_TEMP/task100-contract.out"
       - name: Embed the failsafe rescue page
         # E4 v1 (task-73): the rescue page is a single self-contained HTML file
         # (no CDN, no i18n). The embed step runs after "git am" and before
@@ -616,6 +639,29 @@ jobs:
             exit 1
           fi
           echo "cold rescue gate: do_e2631rescue brings up the network reference clocks"
+          # task-100: the t92f cold rescue printed 'lan1 up' and then stopped
+          # answering on lan1.  The reference clock detector may only skip the
+          # clock programming: the pin mux/GPIO replay is board state, and the
+          # PHY is reset whenever this boot programmed the clock tree, so a
+          # link inherited from the previous owner cannot survive the change.
+          grep -q 'e2631_netstart_plan_make' board/zte/zxhn-e2631/e2631net.c
+          if ! awk '/^void e2631_net_refclk_init\(/,/^}/' board/zte/zxhn-e2631/e2631net.c | grep -q 'if (plan.run_pinmux)'; then
+            echo "::error::the pin mux is no longer replayed on every boot"
+            exit 1
+          fi
+          grep -q 'refclk_programmed = true;' board/zte/zxhn-e2631/e2631net.c
+          grep -q 'e2631_net_refclk_reprogrammed' board/zte/zxhn-e2631/e2631net.c
+          grep -q 'e2631_net_refclk_reprogrammed' drivers/net/zx279128s_eth.c
+          grep -q 'phy_reset(phydev);' drivers/net/zx279128s_eth.c
+          if ! awk '/^int zx279128s_eth_start\(/,/^}/' drivers/net/zx279128s_eth.c | grep -q 'PHY reset after the reference clock programming'; then
+            echo "::error::the Ethernet start does not reset the PHY after the clock programming"
+            exit 1
+          fi
+          if ! grep -aq 'PHY reset after the reference clock programming' build/u-boot.bin; then
+            echo "::error::u-boot.bin is missing the task-100 PHY reset marker"
+            exit 1
+          fi
+          echo "task-100 gate: pinmux always runs, PHY reset after clock programming"
           # task-94: the rescue must not format or hash through corrupted state.
           # Every digest uses an explicitly zeroed sha256_context, and
           # rescue_fmt() refuses to write once the output cursor leaves the

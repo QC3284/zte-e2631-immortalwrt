@@ -1,0 +1,234 @@
+From 4df6a95ab9385fd1ac12605b6c6c8f71e8e642d4 Mon Sep 17 00:00:00 2001
+From: QC3284 <2078725082@qq.com>
+Date: Sat, 28 Nov 2026 21:08:36 +0800
+Subject: [PATCH 1/2] board: zte: always replay the pin mux before the refclock
+ skip
+
+e2631_refclk_is_ready() only answers whether the network clock tree
+(the fractional PLL, the SerDes block and the LSP1 divider) is already
+programmed.  The pin mux words and the GPIO table are board state: a warm
+reset can hand the pins over in whatever state the previous owner left
+them, and nothing else in this boot programs them.  The early return in
+e2631_net_refclk_init() skipped both, so a boot whose clock registers
+matched the vendor post-init state ran with someone else's pin mux.
+
+Move the decision into e2631netstart.h so the split is explicit and pure:
+the pin mux always runs, the clock tree is programmed only when the six
+registers are not in the vendor state, and the PHY is reset exactly when
+the clock tree was programmed.  The last field is consumed by the next
+patch in the Ethernet start.
+
+Signed-off-by: QC3284 <2078725082@qq.com>
+---
+ board/zte/zxhn-e2631/e2631net.c      | 48 ++++++++++++++-----
+ board/zte/zxhn-e2631/e2631net.h      |  7 +++
+ board/zte/zxhn-e2631/e2631netstart.h | 72 ++++++++++++++++++++++++++++
+ board/zte/zxhn-e2631/e2631refclk.h   |  4 ++
+ 4 files changed, 118 insertions(+), 13 deletions(-)
+ create mode 100644 board/zte/zxhn-e2631/e2631netstart.h
+
+diff --git a/board/zte/zxhn-e2631/e2631net.c b/board/zte/zxhn-e2631/e2631net.c
+index 9ab3f9f9..ae8fb797 100644
+--- a/board/zte/zxhn-e2631/e2631net.c
++++ b/board/zte/zxhn-e2631/e2631net.c
+@@ -69,6 +69,7 @@
+ #include <stdio.h>
+ 
+ #include "e2631net.h"
++#include "e2631netstart.h"
+ #include "e2631refclk.h"
+ 
+ /* Top CRM: system clock selection, gates, PLLs and resets. */
+@@ -239,21 +240,27 @@ static void e2631_refclk_snapshot(struct e2631_refclk_state *state)
+  * Field layout is the one the kernel clock driver documents: FBDIV bits[17:6],
+  * PD1 bits[5:3], PD2 bits[2:0], FRAC in the second register bits[23:0].
+  *
+- * The sequence drives the PLLs, the SerDes lanes and the pinmux, and it waits
+- * about 750 ms in total.  Both the kernel hand-off (e2631boot) and the
+- * Ethernet start call it, so it runs once per boot: a second call returns
+- * immediately and leaves the programmed registers untouched.
++ * The sequence drives the PLLs and the SerDes lanes and waits about 750 ms.
++ * The pin mux and the GPIO table are board state, not clock state: a warm
++ * reset can hand the pins over in the previous owner's state, and nothing
++ * else in this boot programs them, so the plan always replays them
++ * (e2631netstart.h).  The clock tree is only programmed when the six
++ * registers are not in the vendor post-init state, and the Ethernet start
++ * resets the PHY when this boot did program it: the PHY otherwise reports
++ * the link the previous owner negotiated on lanes that no longer exist.
+  *
+- * When the registers already hold the vendor's post-init state the tree was
+- * brought up by someone else (the RAM chain runs the vendor U-Boot first).
+- * Reprogramming the PLL and the SerDes then drives the PHY autonegotiation
+- * that the vendor started into a timeout, which is why the first cold rescue
+- * command used to fail with 'PHY startup failed (-110)'.  In that case only
+- * remember that the work is done.
++ * Reprogramming from under a running PHY autonegotiation is what used to
++ * break the first cold rescue command with 'PHY startup failed (-110)';
++ * e2631boot, the e2631refclk command and the Ethernet start all call this
++ * function, so it runs once per boot and a second call returns immediately.
+  */
++/* Set when this boot programmed the clock tree; see the accessor below. */
++static bool refclk_programmed;
++
+ void e2631_net_refclk_init(void)
+ {
+ 	struct e2631_refclk_state state;
++	struct e2631_netstart_plan plan;
+ 	static int refclk_done;
+ 	unsigned int i;
+ 	u32 val, frac, strap;
+@@ -262,14 +269,17 @@ void e2631_net_refclk_init(void)
+ 		return;
+ 
+ 	e2631_refclk_snapshot(&state);
+-	if (e2631_refclk_is_ready(&state)) {
++	plan = e2631_netstart_plan_make(e2631_refclk_is_ready(&state));
++
++	if (plan.run_pinmux)
++		e2631_pinmux_gpio_init();
++
++	if (!plan.program_refclk) {
+ 		printf("e2631net: network reference clock already set up, skipping\n");
+ 		refclk_done = 1;
+ 		return;
+ 	}
+ 
+-	e2631_pinmux_gpio_init();
+-
+ 	val = e2631_readl(E2631_TOP_CRM_PLL0);
+ 	val |= BIT(31);
+ 	val &= ~(BIT(27) | BIT(24));
+@@ -335,9 +345,21 @@ void e2631_net_refclk_init(void)
+ 	val |= 0x00100000;
+ 	e2631_writel(val, E2631_TOP_CRM_CTRL0C);
+ 
++	refclk_programmed = true;
+ 	refclk_done = 1;
+ }
+ 
++/*
++ * Did this boot program the network clock tree?  The Ethernet start resets the
++ * PHY when it did: the link a PHY reports right after the reprogramming can
++ * still be the previous owner's link, negotiated on lane state that no longer
++ * exists, and the switch data path then never matches it.
++ */
++bool e2631_net_refclk_reprogrammed(void)
++{
++	return refclk_programmed;
++}
++
+ static void e2631_refclk_dump(const char *tag)
+ {
+ 	printf("e2631refclk: %s PLL0=%08x PLL1=%08x CTRL8=%08x\n",
+diff --git a/board/zte/zxhn-e2631/e2631net.h b/board/zte/zxhn-e2631/e2631net.h
+index 1a6a4f06..abc4c6a2 100644
+--- a/board/zte/zxhn-e2631/e2631net.h
++++ b/board/zte/zxhn-e2631/e2631net.h
+@@ -11,4 +11,11 @@
+ 
+ void e2631_net_refclk_init(void);
+ 
++/*
++ * true when e2631_net_refclk_init() programmed the PLL/SerDes clock tree in
++ * this boot (false when it found the vendor post-init state and skipped).
++ * The Ethernet start resets and renegotiates the PHY when this is true.
++ */
++bool e2631_net_refclk_reprogrammed(void);
++
+ #endif /* __ZXHN_E2631_NET_H__ */
+diff --git a/board/zte/zxhn-e2631/e2631netstart.h b/board/zte/zxhn-e2631/e2631netstart.h
+new file mode 100644
+index 00000000..66fd171a
+--- /dev/null
++++ b/board/zte/zxhn-e2631/e2631netstart.h
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * ZTE ZXHN E2631 (Sanechips ZX279128S) network start-up plan.
++ *
++ * The board bring-up mixes two kinds of state:
++ *
++ *   - board state: the pin mux words and the default GPIO outputs come from
++ *     the vendor board table (zte_gpio_init, 0x47f2f314).  A warm reset can
++ *     hand the pins over in whatever state the previous owner (the vendor
++ *     bootloader, this U-Boot or the Linux pinctrl driver) left them, so the
++ *     table must be replayed on every boot;
++ *
++ *   - clock state: the fractional PLL, the SerDes/analog block and the LSP1
++ *     divider on TOP CRM / CRM2 / LSP1.  They survive a warm reset, and
++ *     reprogramming them from under a PHY autonegotiation that is already
++ *     running is what used to break the first cold rescue command
++ *     ('PHY startup failed (-110)').
++ *
++ * e2631_refclk_is_ready() only answers the clock question, so it must not
++ * decide the pin mux.  This helper turns the detector result into the plan
++ * e2631_net_refclk_init() follows, and the Ethernet start additionally resets
++ * the PHY when the clock tree was reprogrammed in this boot: after the
++ * reprogramming a PHY that still reports the previous boot's link would
++ * otherwise carry a stale link into the data path.
++ *
++ * The helper is pure so a host fixture can pin the cold and warm-residual
++ * decisions.
++ *
++ * Copyright (C) 2026 QC3284
++ */
++
++#ifndef __ZXHN_E2631_NETSTART_H__
++#define __ZXHN_E2631_NETSTART_H__
++
++#include <stdbool.h>
++
++/**
++ * struct e2631_netstart_plan - what the network bring-up must do this boot
++ * @run_pinmux: replay the vendor pin mux and GPIO table (always true)
++ * @program_refclk: program the PLL/SerDes/LSP1 clock tree
++ * @reset_phy: reset and renegotiate the PHY after the reprogramming
++ */
++struct e2631_netstart_plan {
++	bool run_pinmux;
++	bool program_refclk;
++	bool reset_phy;
++};
++
++/**
++ * e2631_netstart_plan_make() - decide the bring-up steps from the clock state
++ * @refclk_ready: result of e2631_refclk_is_ready() on the register snapshot
++ *
++ * The pin mux is board state and always runs.  The clock tree is only
++ * programmed when it is still at reset, and the PHY is reset exactly when it
++ * was programmed (the link the PHY reports then belongs to the previous
++ * owner's lane state).
++ *
++ * Return: the plan for this boot.
++ */
++static inline struct e2631_netstart_plan
++e2631_netstart_plan_make(bool refclk_ready)
++{
++	struct e2631_netstart_plan plan = {
++		.run_pinmux = true,
++		.program_refclk = !refclk_ready,
++		.reset_phy = !refclk_ready,
++	};
++
++	return plan;
++}
++
++#endif /* __ZXHN_E2631_NETSTART_H__ */
+diff --git a/board/zte/zxhn-e2631/e2631refclk.h b/board/zte/zxhn-e2631/e2631refclk.h
+index 30912518..ce9acb85 100644
+--- a/board/zte/zxhn-e2631/e2631refclk.h
++++ b/board/zte/zxhn-e2631/e2631refclk.h
+@@ -12,6 +12,10 @@
+  * PLL and the SerDes from under the PHYs it just brought up is what made
+  * the first cold rescue command fail with 'PHY startup failed (-110)'.
+  *
++ * The helper answers only the clock question.  The board pin mux and the GPIO
++ * table are board state and are replayed on every boot regardless of this
++ * result (e2631netstart.h); this detector must never be used to skip them.
++ *
+  * The helper is a pure function so a host fixture can pin the expected
+  * register values.
+  *
+-- 
+2.56.1
+

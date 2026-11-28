@@ -568,6 +568,23 @@ ok('the task-99 t92f fixes stay pinned',
     .every((s) => has(UBOOT_WF, s)) &&
   ['telnetd_line_test.c', 'refclk_state_test.c', 'task99_contract_test.sh']
     .every((f) => fs.existsSync(path.join(REPO, 'uboot-port/tests', f))));
+
+// task-100: the t92f cold rescue came up with a 1 Gbps lan1 link and then
+// stopped answering.  The reference clock detector may only skip the clock
+// programming: the pin mux/GPIO replay is board state, and the PHY is reset
+// whenever this boot programmed the clock tree so a link inherited from the
+// previous owner cannot survive the change.  A host fixture pins the plan
+// matrix and a source contract pins the ordering and the workflow hooks.
+ok('the task-100 cold-rescue network fixes stay pinned',
+  ['Compile and run the network start fixture', 'Run the task-100 source contract fixture',
+    'network start fixture: PASS', 'task-100 contract fixture: PASS',
+    'task-100 gate: pinmux always runs, PHY reset after clock programming']
+    .every((s) => has(UBOOT_WF, s)) &&
+  ['e2631_netstart_plan_make', 'refclk_programmed = true;', 'phy_reset(phydev);']
+    .every((s) => has(UBOOT_WF, s)) &&
+  has(UBOOT_WF, 'PHY reset after the reference clock programming') &&
+  ['netstart_test.c', 'task100_contract_test.sh']
+    .every((f) => fs.existsSync(path.join(REPO, 'uboot-port/tests', f))));
 ok('UBOOT-INFO records the E4 v3 budget and the final size chain',
   ['E4 v3 gate bytes:', 'headroom bytes vs E4 v3 gate:', 'size delta vs v3 baseline:',
     'E4 v3 budget:'].every((s) => has(UBOOT_WF, s)));

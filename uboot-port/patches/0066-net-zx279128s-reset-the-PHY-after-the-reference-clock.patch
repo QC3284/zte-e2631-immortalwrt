@@ -1,0 +1,64 @@
+From 9a7954333607675ef9ef77996eb8e2297b4a8c2a Mon Sep 17 00:00:00 2001
+From: QC3284 <2078725082@qq.com>
+Date: Sat, 28 Nov 2026 21:08:49 +0800
+Subject: [PATCH 2/2] net: zx279128s: reset the PHY after the reference clock
+ programming
+
+The t92f gate loaded the rescue image into RAM after a warm reboot.  The
+serial log shows the reference clock was (re)programmed this boot, the PHY
+startup succeeded on the first try ("Waiting for PHY auto negotiation to
+complete...... done", "lan1 up, 1000 Mbit/s full duplex"), yet every frame
+stayed inside the SoC and the host saw no traffic at all: the data path
+was bound to the link the previous owner had negotiated on lane state that
+the reprogramming replaced.
+
+Reset the PHY after a boot that programmed the clock tree, so it negotiates
+again against the new lane state, exactly like a cold boot.  Booting with
+a matching vendor refclock (skip path) does not reset anything, because
+nothing was disturbed there.  phy_reset() restarts autonegotiation by
+itself; phy_config()/phy_startup() follow the same order as before.
+
+Signed-off-by: QC3284 <2078725082@qq.com>
+---
+ drivers/net/zx279128s_eth.c | 12 ++++++++++++
+ drivers/net/zx279128s_eth.h |  3 +++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/drivers/net/zx279128s_eth.c b/drivers/net/zx279128s_eth.c
+index 01c2d5f2..f2ed6c1b 100644
+--- a/drivers/net/zx279128s_eth.c
++++ b/drivers/net/zx279128s_eth.c
+@@ -750,6 +750,18 @@ static int zx279128s_eth_start(struct udevice *dev)
+ 		return -ENODEV;
+ 	}
+ 
++	/*
++	 * When this boot programmed the network clock tree, the PHY may still
++	 * report the link the previous owner negotiated on lane state that no
++	 * longer exists.  Reset it and let it negotiate again against the new
++	 * state instead of carrying a stale link into the data path: a warm
++	 * reset with a matching refclock has to behave like a cold boot.
++	 */
++	if (e2631_net_refclk_reprogrammed()) {
++		printf("zx279128s: PHY reset after the reference clock programming\n");
++		phy_reset(phydev);
++	}
++
+ 	phydev->supported &= PHY_GBIT_FEATURES;
+ 	phydev->advertising = phydev->supported;
+ 	phy_config(phydev);
+diff --git a/drivers/net/zx279128s_eth.h b/drivers/net/zx279128s_eth.h
+index 09453a22..1fb2577f 100644
+--- a/drivers/net/zx279128s_eth.h
++++ b/drivers/net/zx279128s_eth.h
+@@ -177,4 +177,7 @@
+  */
+ void e2631_net_refclk_init(void);
+ 
++/* true when this boot programmed the network clock tree, see e2631net.h */
++bool e2631_net_refclk_reprogrammed(void);
++
+ #endif /* __ZX279128S_ETH_H__ */
+-- 
+2.56.1
+

@@ -5,7 +5,7 @@
 SPI-NAND 只读路径，0006/0007 为 A3 的槽位感知启动 + 只读 env，0008/0009 为 C1a 的 bootm ATAGS 修复 +
 env 日志名称诊断，0010 为产品入口 0x47F00000，0011 为跳转前的 CP15 归一化，0012 为厂商 board_eth_init
 的网络参考时钟/SerDes/管脚补齐，0013 为厂商在板级表回放后补驱动的两根 GPIO（PCIe 端点复位/供电线），0014 为自更新命令 `e2631flash`/`e2631verify`/`e2631slot`（flash 源先经 1 MiB bounce buffer 暂存，payload 与 readback 各打印 CRC32），0015 为 `CONFIG_CMD_MTD_WRITE` 开关（我们的 defconfig 关掉它，`e2631flash` 成为镜像里唯一的 MTD 写入口），0016 为 class-1 跨槽回退（选中槽 uImage 校验失败时自动改启另一槽一次，只回退本次启动、不写 flash/env），0017 为 `e2631env` 环境写回（白名单 + 厂商键快照 + 坏块预检/擦除/全 FF/写入/回读五步），0018/0019/0020 为 E2 U-Boot 以太网（MDIO 总线 + 交换机/流量管理器/DMA 初始化 + datapath 驱动与 `e2631net` 调试命令；固定 16 MiB DMA arena，单口 lan1），0021/0022 为 checkpatch 收口（新增一段 MAINTAINERS 条目覆盖板级/SoC/驱动/DTS/defconfig/命令文档，新增 `doc/usage/cmd/e2631net.rst` 用法页；两个 patch 都不含代码改动）
-、0025 为 defconfig-only 瘦身（`# CONFIG_MMC is not set` 一行；MMC=n → BLK=n 级联丢掉 EFI loader / 标准启动 / FAT / 块缓存，控制台少 `bootefi`/`eficonfig`/`bootflow`/`bcb`，`bootm` 与全部 `e2631*` 命令不变）、0026/0027/0028 为 E4 v1 救援模式（bl-mt798x-dhcpd 的最小 TCP/DHCP 栈 + `e2631flash` 五步写 job API + `e2631rescue` 的 DHCP/HTTP 救援页；只写 mtd0 的 U-Boot 区 `0x20000..0xC0000`（655360 B，写长度 0xA0000，源指针=镜像首地址）并复用 `e2631flash` 五步写，带 SHA-256 契约与结构校验，不自动重启）、0029 为厂商 TOPCRM 软复位（`0x94000044`）替换占位 `reset_cpu()`、0030 为环境区读取重试与失败现场打印（3 次重试仍失败才回落默认环境，打印偏移、CRC32 与前 64 字节）、0031 为 F2 的 TX 诊断（描述符变体运行时可切换，默认仍是内核的 directed-egress 描述符；`e2631net tx` 发广播探测帧并打印全量 TX/桥块状态，`e2631net sbrg allow` 回放 egress mask 复位值；只加诊断，不改默认发送路径）、0032 为 F2 根因修复（交换转发控制 `0x1cc000` 写 `17` 而不是误植的 `BIT(17)`：内核驱动与厂商 U-Boot 都写 `17`，写错时 TM 收下描述符并报完成、交换机却不转发、帧不上线；另新增 `e2631net bmu` 寄存器转储、`0x1fc` 改称 `dma err`、SBRG 状态常显）、0034 为冷启动救援修复（`do_e2631rescue()` 在 `net_init()`/`eth_init()` 之前显式调用幂等的 `e2631_net_refclk_init()`：flash 冷启动直接进救援时 `e2631boot` 还没跑过，网络参考时钟/SerDes 未建立，内部 PHY 的 MDIO 不应答、`phy_startup()` 约 5 s 后超时（-110，`no usable Ethernet device`）；RAM 验收当时能过只是因为先跑过 `e2631net`/`e2631boot`）、0035 为恢复键进救援（board_late_init 里裸 MMIO 轮询 reset/GPIO18 与 mesh/GPIO20，任一键连续按住 2 s 就把 `bootcmd` 在 RAM 内改成 `e2631rescue`；松手取消，不写 env/flash，另加只读 `e2631key` 诊断命令）、0036 为 E4 v2 的共享槽核心与槽写入器（Linux 侧 `e2631-fwslot` 逻辑编译进 U-Boot，`e2631_slotcore.c` 与 kit `tests/native/uboot/` 副本逐字节一致并有主机 fixture；`e2631fwslot.c` 是镜像里唯一写固件槽的 MTD shim）、0037 为 `rootfs_data` 擦除/全 FF 校验与一次性启动槽覆盖（只认名为 `rootfs_data` 且偏移/长度精确匹配的分区；`e2631_next_slot` 只改本次启动，不写 env）、0038 为救援页的分阶段环境写（begin/poll/end，同一五步写、同一白名单/厂商快照）、0039 为 E4 v2.1 多功能救援（`/slots`、`/env`、`/backup` 只读接口与 `/firmware`、`/boot`、`/factory`、`/env`、`/console` 写/控制接口；固件包只写目标槽，bootloader/slot/rootfs_data/env 各有唯一 owner），0040/0041 为 task-94 防御性自检（所有 SHA-256 使用显式清零的 `sha256_context`，哈希前校验上传窗口基址/长度；`rescue_fmt` 在输出游标离开已登记缓冲区时打印 FATAL 并拒绝渲染，`/status`、`/slots` 返回 500 `output cursor corrupted`）、0042 为 E4 v3 的尺寸回收（defconfig 关掉 `CONFIG_CMD_FDT` 与 `CONFIG_CMD_TFTPBOOT`，实测省 12,380 B；代价是控制台没有 `fdt`/`tftp`，主机到 U-Boot 的网络传输改由救援页承担，串口恢复仍可用 `loadx` + `e2631flash`）、0043 为产品串比较对齐 Linux（`E2631_PRODUCT_LEN` 16→17，主机 fixture 增第 17 字节向量、涨到 52 项）、0044 为 `POST /console` 原始长度检查（257 B 以上返回 400 `only a single command is allowed`，不再静默截断并执行前缀）、0045 为 E4 v3 系统信息与启动日志（GET `/sysinfo` 固定键序含 CP15/SPI-NAND id/时钟寄存器，GET `/log` 返回进入救援时抓取的 console 记录快照、`?download=1` 加附件头；`/status` 增 `log_bytes`/`log_overflow`）、0046 为只读完整性校验（POST `/integrity` 对 mtd0 `0x20000..0xC0000` 算 CRC32+SHA-256，可带 `expect` 或 `X-E2631-Expected-Sha256` 比对，返回 `match=ok|mismatch|absent`）、0047 为槽与 rootfs 备份流（`/backup?part=slot0|slot1|rootfs|header`，整槽用 1 MiB cache-aligned bounce、先两遍读算 CRC32/SHA-256 再流）、0048 为确认重启与蓝灯心跳（POST `/reboot` 需 `X-E2631-Confirm: reboot`，先回 `result=accepted` 再等 `DATA_SENT` 约 300 ms 调 `reset_cpu()`；救援期间 GPIO0 bit8 按 1 Hz 闪、退出时恢复原 DIR/DATA）、0049 为 DHCP 配置进 env（`e2631_dhcp_ipaddr`/`netmask`/`pool_start`/`pool_size` 优先于旧 `dhcpd_pool_*`，非法值回落默认并在 `/status` 报 `dhcp_source=fallback` 与 `dhcp_warning`）、0052 为 task-93 的 DHCP 池误报修复（干净环境下 `/status` 曾报 `dhcp_source=fallback`：`rescue_dhcp_load()` 用 `s_addr & 0xff` 取到的是一字节 192 而不是主机八位组 1，默认池 100..200 因此被误判为包含服务器；改为经 `ntohl()` 取最后一字节并把校验收进 `e2631dhcp.h` 的主机 fixture）、0053 为 task-95 的救援页面流式发送（v3 页面 gzip 24,904 B 超过 16,384 B 的响应缓冲，`GET /` 曾因 `rescue_reply()` 装不下而直接关连接、空回复；改为 4 KiB 分块经 `mtk_tcp_send_data()` + `DATA_SENT` 推进流式发送，块算术收进 `e2631page.h` 并有主机 fixture）、0054 为 task-95 的请求 URI 与连接释放修复（URI 不再复制进 96 B 的 `path[96]`，改指向请求头原始行，`/console` 的 257 B 长度门在未截断的原始 query 上判定；`REMOTE_CLOSED` 连接现在释放 pdata 与 1 MiB 备份 bounce buffer——此前每个死连接泄漏约 17.7 KB 加 1 MiB，三次大备份后 4 MiB 堆耗尽、新连接 calloc 失败即被 RST，表现为 257 B 请求后救援'卡死'）。0055 为 task-97 的最小 DNS 应答器（移植上游 bl-mt798x-dhcpd 的 DNS 服务器，A 记录应答，`dnsd_domain` 默认 `failsafe.lan`，host fixture 29 项）、0056 为最小 RFC-854 telnet 服务器（TCP 23，单连接、IAC ECHO/SGA、行编辑、4 KiB 输出环、console record 捕获、Ctrl-C 走 `mtk_tcp_abort_request()`；`telnet_port` 可改端口）、0057 为救援页控制台端点（`POST /console/exec` multipart `cmd`/可选 `token`、`POST /console/poll` JSON 输出、`POST /console/abort`、`POST /console/clear`；与 telnetd 共享唯一执行槽，忙时 503/`console is busy`，网络命令结束后在主循环重初始化 eth 并重注册 DHCP/DNS handler，`/console?cmd=` 保留为回退）、0058 为环境候选块与 flash 键集对齐（`fdtcontroladdr` 与 `serial@...` 的 stdio 等运行时键在对比前临时改回 flash 值/删除，真正的 no-change 写不再被厂商白名单拒绝）、0059 为 `/env` 写路径的 DHCP 池范围规则（`e2631_dhcp_pool_ok()` 检查池与服务器地址冲突，非法返回 400 而不是 403）。0060/0061 为 t92d 事故修复（0060：`/env` 候选块只由 flash 基线块与请求的单个键生成，RAM 环境不再参与；0061：对齐记录改存键名副本、CLI 保存前把候选块还原成 `key=value` 形式，避免第二次导出覆盖键字符串和写出被 parse 拆开的块）。0062-0064 为 task-99 的 t92f 修复（0062：telnet 命令行尾交接先置 NUL 再经 `mtk_telnetd_copy_line()` 复制，连接死亡/关闭时先恢复 console record 再释放共享执行槽；0063：网络参考时钟已由厂商初始化时跳过重编程，`rescue_loop()` 对 `eth_init()` 最多重试 3 次，冷启动第一条命令即可用；0064：DNS A 记录改为启动时 pin 住救援地址而不是读共享 `net_ip`，日志同时打印两者，救援主循环发现 `net_ip` 被改会告警并恢复）。
+、0025 为 defconfig-only 瘦身（`# CONFIG_MMC is not set` 一行；MMC=n → BLK=n 级联丢掉 EFI loader / 标准启动 / FAT / 块缓存，控制台少 `bootefi`/`eficonfig`/`bootflow`/`bcb`，`bootm` 与全部 `e2631*` 命令不变）、0026/0027/0028 为 E4 v1 救援模式（bl-mt798x-dhcpd 的最小 TCP/DHCP 栈 + `e2631flash` 五步写 job API + `e2631rescue` 的 DHCP/HTTP 救援页；只写 mtd0 的 U-Boot 区 `0x20000..0xC0000`（655360 B，写长度 0xA0000，源指针=镜像首地址）并复用 `e2631flash` 五步写，带 SHA-256 契约与结构校验，不自动重启）、0029 为厂商 TOPCRM 软复位（`0x94000044`）替换占位 `reset_cpu()`、0030 为环境区读取重试与失败现场打印（3 次重试仍失败才回落默认环境，打印偏移、CRC32 与前 64 字节）、0031 为 F2 的 TX 诊断（描述符变体运行时可切换，默认仍是内核的 directed-egress 描述符；`e2631net tx` 发广播探测帧并打印全量 TX/桥块状态，`e2631net sbrg allow` 回放 egress mask 复位值；只加诊断，不改默认发送路径）、0032 为 F2 根因修复（交换转发控制 `0x1cc000` 写 `17` 而不是误植的 `BIT(17)`：内核驱动与厂商 U-Boot 都写 `17`，写错时 TM 收下描述符并报完成、交换机却不转发、帧不上线；另新增 `e2631net bmu` 寄存器转储、`0x1fc` 改称 `dma err`、SBRG 状态常显）、0034 为冷启动救援修复（`do_e2631rescue()` 在 `net_init()`/`eth_init()` 之前显式调用幂等的 `e2631_net_refclk_init()`：flash 冷启动直接进救援时 `e2631boot` 还没跑过，网络参考时钟/SerDes 未建立，内部 PHY 的 MDIO 不应答、`phy_startup()` 约 5 s 后超时（-110，`no usable Ethernet device`）；RAM 验收当时能过只是因为先跑过 `e2631net`/`e2631boot`）、0035 为恢复键进救援（board_late_init 里裸 MMIO 轮询 reset/GPIO18 与 mesh/GPIO20，任一键连续按住 2 s 就把 `bootcmd` 在 RAM 内改成 `e2631rescue`；松手取消，不写 env/flash，另加只读 `e2631key` 诊断命令）、0036 为 E4 v2 的共享槽核心与槽写入器（Linux 侧 `e2631-fwslot` 逻辑编译进 U-Boot，`e2631_slotcore.c` 与 kit `tests/native/uboot/` 副本逐字节一致并有主机 fixture；`e2631fwslot.c` 是镜像里唯一写固件槽的 MTD shim）、0037 为 `rootfs_data` 擦除/全 FF 校验与一次性启动槽覆盖（只认名为 `rootfs_data` 且偏移/长度精确匹配的分区；`e2631_next_slot` 只改本次启动，不写 env）、0038 为救援页的分阶段环境写（begin/poll/end，同一五步写、同一白名单/厂商快照）、0039 为 E4 v2.1 多功能救援（`/slots`、`/env`、`/backup` 只读接口与 `/firmware`、`/boot`、`/factory`、`/env`、`/console` 写/控制接口；固件包只写目标槽，bootloader/slot/rootfs_data/env 各有唯一 owner），0040/0041 为 task-94 防御性自检（所有 SHA-256 使用显式清零的 `sha256_context`，哈希前校验上传窗口基址/长度；`rescue_fmt` 在输出游标离开已登记缓冲区时打印 FATAL 并拒绝渲染，`/status`、`/slots` 返回 500 `output cursor corrupted`）、0042 为 E4 v3 的尺寸回收（defconfig 关掉 `CONFIG_CMD_FDT` 与 `CONFIG_CMD_TFTPBOOT`，实测省 12,380 B；代价是控制台没有 `fdt`/`tftp`，主机到 U-Boot 的网络传输改由救援页承担，串口恢复仍可用 `loadx` + `e2631flash`）、0043 为产品串比较对齐 Linux（`E2631_PRODUCT_LEN` 16→17，主机 fixture 增第 17 字节向量、涨到 52 项）、0044 为 `POST /console` 原始长度检查（257 B 以上返回 400 `only a single command is allowed`，不再静默截断并执行前缀）、0045 为 E4 v3 系统信息与启动日志（GET `/sysinfo` 固定键序含 CP15/SPI-NAND id/时钟寄存器，GET `/log` 返回进入救援时抓取的 console 记录快照、`?download=1` 加附件头；`/status` 增 `log_bytes`/`log_overflow`）、0046 为只读完整性校验（POST `/integrity` 对 mtd0 `0x20000..0xC0000` 算 CRC32+SHA-256，可带 `expect` 或 `X-E2631-Expected-Sha256` 比对，返回 `match=ok|mismatch|absent`）、0047 为槽与 rootfs 备份流（`/backup?part=slot0|slot1|rootfs|header`，整槽用 1 MiB cache-aligned bounce、先两遍读算 CRC32/SHA-256 再流）、0048 为确认重启与蓝灯心跳（POST `/reboot` 需 `X-E2631-Confirm: reboot`，先回 `result=accepted` 再等 `DATA_SENT` 约 300 ms 调 `reset_cpu()`；救援期间 GPIO0 bit8 按 1 Hz 闪、退出时恢复原 DIR/DATA）、0049 为 DHCP 配置进 env（`e2631_dhcp_ipaddr`/`netmask`/`pool_start`/`pool_size` 优先于旧 `dhcpd_pool_*`，非法值回落默认并在 `/status` 报 `dhcp_source=fallback` 与 `dhcp_warning`）、0052 为 task-93 的 DHCP 池误报修复（干净环境下 `/status` 曾报 `dhcp_source=fallback`：`rescue_dhcp_load()` 用 `s_addr & 0xff` 取到的是一字节 192 而不是主机八位组 1，默认池 100..200 因此被误判为包含服务器；改为经 `ntohl()` 取最后一字节并把校验收进 `e2631dhcp.h` 的主机 fixture）、0053 为 task-95 的救援页面流式发送（v3 页面 gzip 24,904 B 超过 16,384 B 的响应缓冲，`GET /` 曾因 `rescue_reply()` 装不下而直接关连接、空回复；改为 4 KiB 分块经 `mtk_tcp_send_data()` + `DATA_SENT` 推进流式发送，块算术收进 `e2631page.h` 并有主机 fixture）、0054 为 task-95 的请求 URI 与连接释放修复（URI 不再复制进 96 B 的 `path[96]`，改指向请求头原始行，`/console` 的 257 B 长度门在未截断的原始 query 上判定；`REMOTE_CLOSED` 连接现在释放 pdata 与 1 MiB 备份 bounce buffer——此前每个死连接泄漏约 17.7 KB 加 1 MiB，三次大备份后 4 MiB 堆耗尽、新连接 calloc 失败即被 RST，表现为 257 B 请求后救援'卡死'）。0055 为 task-97 的最小 DNS 应答器（移植上游 bl-mt798x-dhcpd 的 DNS 服务器，A 记录应答，`dnsd_domain` 默认 `failsafe.lan`，host fixture 29 项）、0056 为最小 RFC-854 telnet 服务器（TCP 23，单连接、IAC ECHO/SGA、行编辑、4 KiB 输出环、console record 捕获、Ctrl-C 走 `mtk_tcp_abort_request()`；`telnet_port` 可改端口）、0057 为救援页控制台端点（`POST /console/exec` multipart `cmd`/可选 `token`、`POST /console/poll` JSON 输出、`POST /console/abort`、`POST /console/clear`；与 telnetd 共享唯一执行槽，忙时 503/`console is busy`，网络命令结束后在主循环重初始化 eth 并重注册 DHCP/DNS handler，`/console?cmd=` 保留为回退）、0058 为环境候选块与 flash 键集对齐（`fdtcontroladdr` 与 `serial@...` 的 stdio 等运行时键在对比前临时改回 flash 值/删除，真正的 no-change 写不再被厂商白名单拒绝）、0059 为 `/env` 写路径的 DHCP 池范围规则（`e2631_dhcp_pool_ok()` 检查池与服务器地址冲突，非法返回 400 而不是 403）。0060/0061 为 t92d 事故修复（0060：`/env` 候选块只由 flash 基线块与请求的单个键生成，RAM 环境不再参与；0061：对齐记录改存键名副本、CLI 保存前把候选块还原成 `key=value` 形式，避免第二次导出覆盖键字符串和写出被 parse 拆开的块）。0062-0064 为 task-99 的 t92f 修复（0062：telnet 命令行尾交接先置 NUL 再经 `mtk_telnetd_copy_line()` 复制，连接死亡/关闭时先恢复 console record 再释放共享执行槽；0063：网络参考时钟已由厂商初始化时跳过重编程，`rescue_loop()` 对 `eth_init()` 最多重试 3 次，冷启动第一条命令即可用；0064：DNS A 记录改为启动时 pin 住救援地址而不是读共享 `net_ip`，日志同时打印两者，救援主循环发现 `net_ip` 被改会告警并恢复）。0065/0066 为 task-100 的 t92f 冷救援网络修复（0065：pinmux/GPIO 回放是板级状态而不是时钟状态，`e2631_net_refclk_init()` 改为先构造 netstart plan——pinmux 每次 boot 强制重放，PLL/SerDes 只在六寄存器未就绪时编程；0066：本次 boot 编程过时钟树时，以太网 start 在 `phy_config()`/`phy_startup()` 之前调用 `phy_reset()`，让 PHY 对新 lane 状态重新自协商，避免把上一个 owner 的 stale link 带进数据通路；主机 fixture netstart 13 项 + task-100 源码契约 25 项）。
 pin 文件、设计说明
 （[a2-spi-nand-design.md](a2-spi-nand-design.md)、[a3-slot-boot-design.md](a3-slot-boot-design.md)、
 [a4-soc-state-design.md](a4-soc-state-design.md)、[a5-net-refclk-design.md](a5-net-refclk-design.md)、
@@ -185,7 +185,11 @@ A1 在 RAM 里运行不受此限，但同一个二进制后续要进 mtd0，task
 | patch 0063 sha256 | `36731dadfafe6ca81e231bd15c863e1eacaf4d340a206a2020b25db4f9b24e10` |
 | patch 0064 | `uboot-port/patches/0064-net-dnsd-answer-from-the-pinned-rescue-address.patch`（task-99：`mtk_dnsd_set_answer()` 固定 A 记录地址，日志打印 answer 与 net_ip，救援主循环告警并恢复被改的 net_ip；DNS fixture 35 项） |
 | patch 0064 sha256 | `86b8cb48d83558f135802739600f13c253c91e42494db3cb8bf980a3755bd8d3` |
-| am 之后 tree | `548f064a900ce01e2e51d7bf4b6e6454a21884d1`（与机器无关，64 个 patch） |
+| patch 0065 | `uboot-port/patches/0065-board-zte-always-replay-the-pin-mux-before-the-refcl.patch`（task-100：新增 `e2631netstart.h` 的纯决策 helper，pinmux/GPIO 每次 boot 重放，PLL/SerDes 只在时钟检测未命中时编程；主机 fixture `netstart_test.c` 13 项） |
+| patch 0065 sha256 | `86eab74cfd0199e631a2a03fad5844e60b0d6a858476506c8c98301cc36b1712` |
+| patch 0066 | `uboot-port/patches/0066-net-zx279128s-reset-the-PHY-after-the-reference-clock.patch`（task-100：`e2631_net_refclk_reprogrammed()` 供驱动查询，编程过时钟树时在 `phy_startup()` 前 `phy_reset()` 并打印 marker；源码契约 `task100_contract_test.sh` 25 项） |
+| patch 0066 sha256 | `8ef027d386877bb7348ac93d608843bd4b9f3f03aee2cbd7d74f2b506690f3b2` |
+| am 之后 tree | `c910cd5c3fca4e6e9408b15de1fb76b9688ab4a0`（与机器无关，66 个 patch） |
 | TEXT_BASE | `0x47F00000` |
 | 载荷上限 | `0x9F800` 字节 |
 | 构建可复现 | `E2631_UBOOT_SOURCE_DATE_EPOCH=1795103079`（固定 banner 时间）+ `git am --committer-date-is-author-date`（固定版本 token）；同 pin 两次 CI 构建字节一致（task-69 item d，见 §4 item 15） |
@@ -492,8 +496,8 @@ make O=build -j"$(nproc)"
 ### CI 验收断言（task-44 必须实现）
 
 
-1. `git rev-parse HEAD^{tree}` == `548f064a900ce01e2e51d7bf4b6e6454a21884d1`；每个 patch 的 sha256 与 §1 一致，
-   且 `git rev-list --count <baseline>..HEAD` 等于 patch 数量（当前 64）。
+1. `git rev-parse HEAD^{tree}` == `c910cd5c3fca4e6e9408b15de1fb76b9688ab4a0`；每个 patch 的 sha256 与 §1 一致，
+   且 `git rev-list --count <baseline>..HEAD` 等于 patch 数量（当前 66）。
 2. `.config` 精确包含：`CONFIG_ARCH_ZX279128=y`、`CONFIG_TARGET_ZXHN_E2631=y`、
    `CONFIG_TEXT_BASE=0x47F00000`、`CONFIG_OF_EMBED=y`、`CONFIG_ARM_GLOBAL_TIMER=y`、
    `CONFIG_TIMER=y`、`CONFIG_PL01X_SERIAL=y`、`CONFIG_DM_SERIAL=y`、`CONFIG_CLK=y`、
@@ -523,7 +527,7 @@ make O=build -j"$(nproc)"
    逐类注释，并由运行期断言钉成“恰好这四类”；这四类之外的任何 warning 或任何 error 都会让 uboot-build 失败。
    不加 ignore 时的原始统计是 0 errors / 26 reviewed warnings（0008/0009 各 0/0；0011 与 0012 各 0/2；0013 0/0；
    0014 0/4；0015 0/5；0016 0/0；0017 0/2；0018 修正后 0/1；0019 0/1；0020 0/1；0021 0/0；0022 0/1；
-   0036-0039 各 0/0；0040/0041 各 0/0；0042-0049 各 0/0；0050/0051 各 0/0；0052 0/0；0053/0054 各 0/0；0055-0059 各 0/0；0060/0061 各 0/0；0062-0064 各 0/0，无新增豁免），分项与原因见 §6；
+   0036-0039 各 0/0；0040/0041 各 0/0；0042-0049 各 0/0；0050/0051 各 0/0；0052 0/0；0053/0054 各 0/0；0055-0059 各 0/0；0060/0061 各 0/0；0062-0064 各 0/0；0065/0066 各 0/0，无新增豁免），分项与原因见 §6；
    四类豁免的必要性与 checkpatch.pl 源码依据（2805、3560-3568、2670-2674 行）见
    [evidence/uboot-checkpatch-maintainers-20261122.md](../evidence/uboot-checkpatch-maintainers-20261122.md)。
 7. 内嵌 DTB 的 uart0 compatible 是 `zte,zx29-uart`：`grep -aq 'zte,zx29-uart' build/u-boot.bin`
@@ -713,6 +717,21 @@ make O=build -j"$(nproc)"
     `version` 后 `bdinfo` 不得报 `Unknown command 'bdinfon'`；满探针序列后 telnet/web console 不得 503 busy；
     `/status` 与串口 DNS 行给出的地址必须等于 `e2631rescue: DHCP` 行的服务器地址；`dnsd: started, resolving`
     行必须同时打印 `(net_ip …)` 且两者一致（不一致即 net_ip 被改，按 WARNING 计数判断）；全程零 flash 写。
+
+41. task-100 t92f 冷救援网络（0065/0066）：`e2631netstart.h` 必须含 `struct e2631_netstart_plan`，其
+    `e2631_netstart_plan_make()` 里 `.run_pinmux = true,`、`.program_refclk = !refclk_ready,`、
+    `.reset_phy = !refclk_ready,`；`e2631net.c` 必须先 `e2631_netstart_plan_make(` 再 `if (plan.run_pinmux)`
+    调用 `e2631_pinmux_gpio_init()`，且该行早于 `network reference clock already set up` 早返回；编程路径置
+    `refclk_programmed = true;` 并提供 `bool e2631_net_refclk_reprogrammed(void)`；`zx279128s_eth.c` 的
+    `zx279128s_eth_start()` 必须在 `phy_startup(phydev)` 前查询该 accessor 并 `phy_reset(phydev);`，二进制含
+    `PHY reset after the reference clock programming`。CI 运行 `netstart_test.c`（13 项）与
+    `task100_contract_test.sh`（25 项），打印 `task-100 gate: pinmux always runs, PHY reset after clock programming`。
+42. task-100 真机验收（t92g，零写）：冷 RAM 链加载 66-patch 镜像后首命令 `e2631rescue`，串口应出现
+    `zx279128s: PHY reset after the reference clock programming`（若时钟检测命中则打印 skip 行、不应出现该 reset 行）、
+    随后 `lan1 up`；主机 ping/DHCP/HTTP 必须通。失败时的取证顺序：先看蓝灯是否 1 Hz 闪烁（`rescue_led_tick()`
+    在主循环里，闪烁=主循环存活，问题在数据通路；不闪=主循环卡死，需另查），再在主机侧 `ip -s link`/tcpdump 看
+    双向计数，最后在串口用同一 tty 发 Ctrl-C（verify-docs 的 `attach_console` 路径，不是 serialhub）确认退出路径。
+    冷×1 + 暖重启（SSH reboot）×2 三种入口都要通过；全程零 flash 写，结束核对 mtd0/region/env/secondboot 四个 sha。
 
 ## 5. A1 真机步骤（需用户批准；只读/纯 RAM，不写 flash）
 
@@ -933,7 +952,8 @@ web console/env 对齐/池规则）与页面 v3.1 合计 +18,544 B，第四次�
 硬上限 653,312 − 193,312 headroom 的算法见 §4 item 3/26）；0060/0061 的修复（构造器与键名副本）实测 +728 B，
 第五次统一构建（t92e，run 46136469366）时 `u-boot.bin` 417,752 B（≤ 460,000，余量 42,248 B，比 v3 基线高 12,384 B）；
 0062-0064（task-99 三项修复）实测 +888 B，第六次统一构建（t92f，run 46145688356）最终 `u-boot.bin` 418,640 B
-（≤ 460,000，余量 41,360 B，比 v3 基线高 13,272 B）。零写入验收顺序：先只读 `/sysinfo`、`/log`、`/integrity` 与五个小分区备份，再跑 `validate` 负例；
+（≤ 460,000，余量 41,360 B，比 v3 基线高 13,272 B）；0065/0066（task-100）的净增量待第七次统一构建
+（task-92）测量，门禁按 460,000 B 与 193,312 B headroom 不变。零写入验收顺序：先只读 `/sysinfo`、`/log`、`/integrity` 与五个小分区备份，再跑 `validate` 负例；
 `/reboot` 与整槽备份放在用户批准的真机会话里最后一次做，不要在写任务进行中触发。
 ### E4 v3.1 上游对齐服务（0055-0059，task-97；零写入优先）
 
@@ -988,6 +1008,29 @@ t92e 构建（run `46136469366`，`u-boot.bin` 417,752 B）已带 env candidate 
   `ipaddr` env 回调都会改它。现在 `mtk_dnsd_set_answer()` 在启动时 pin 住救援地址，日志同时打印 answer 与
   `net_ip`，`rescue_loop()` 在 DNS 启动前与主循环中发现 `net_ip` 被改会打印 WARNING 并恢复（最多 3 次）。
   该 WARNING 是诊断线索：若 t92f 现场仍出现，说明还有别的写者，下一轮按首现位置继续定位。
+
+### E4 v3.1 t92f 冷救援网络（0065/0066，task-100；零写入诊断）
+
+t92f 零写门禁的冷救援失败与 task-99 的两个假设都不同：串口里**没有** `network reference clock already set up, skipping`
+（检测未命中、完整 refclk/SerDes/pinmux 序列跑了）、也**没有**任何 `Ethernet start attempt N failed, retrying`（第一次
+eth_init 即成功），`lan1 up, 1000 Mbit/s` 之后设备对 lan1 完全静默：主机侧 carrier=1、route 直连、ping 100% 丢包、
+`ip neigh` FAILED、全部 HTTP 连接超时；串口最后一行为 `press Ctrl-C to leave the rescue mode`。
+
+代码层复核排除了“skip 分支跳过数据通路初始化”：`zx279128s_eth_start()` 在 refclk 之后**无条件**跑 `zx_hw_init()`
+（GLB_RESET 硬复位 → PP/TM 表/BMU/DMA rings/交换机 forward ctrl=17/MAC 全套），skip 只跳过 PLL/SerDes。
+剩下的两个结构性缺陷正是 0065/0066：
+
+- **0065**：把“是否重放 pinmux/GPIO”与“是否编程时钟树”拆开。`e2631_refclk_is_ready()` 只回答时钟问题；pinmux 与
+  默认 GPIO 输出是板级状态（`zte_gpio_init` 的板级表），暖重启后可能停留在上一个 owner（厂商 U-Boot/Linux pinctrl）
+  留下的状态，所以每次 boot 都重放，检测命中时也不跳过。
+- **0066**：本次 boot 一旦编程过时钟树，`e2631_net_refclk_reprogrammed()` 为真，以太网 start 在 `phy_config()`/
+  `phy_startup()` 前先 `phy_reset()`。重编程 PLL/SerDes 会改变 PHY 的参考时钟与 lane 状态，而 PHY 可能仍持有上
+  一个 owner 协商出来的 link；不 reset 就会把 stale link 带进数据通路（本次 t92f 的形态）。
+
+t92f 现场两个遗留观察要在 t92g 用数据确认，不得先下结论：Ctrl-C 经 serialhub 无回显、serial offset 不动，
+verify-docs 据此怀疑主循环卡死；但回看 t92e 的 `--mode exit` 同样因 stale tty holder 失败，故先用蓝灯心跳
+（`rescue_led_tick()` 在主循环里 1 Hz 闪）区分“主循环卡死”与“只是串口工具没接上”。若蓝灯闪而网络不通，
+进一步按 §4 item 42 的主机侧计数定位。
 
 ### 恢复键进救援（0035，task-82；零写入）
 
@@ -1571,3 +1614,11 @@ bit4 = mesh，低电平=按下），只采用进入函数时已经按下的键�
   web console 13 / console query 14 / page stream 17；writer sites 9、checkpatch 0E/0W；
   artifact `e2631-uboot-46145688356`（id 15263512772，11 文件 `sha256sum -c` 全过）。
   无 Release/tag、无设备动作。证据 [evidence/uboot-e4-v31-telnet-cold-dns-20261128.md](../evidence/uboot-e4-v31-telnet-cold-dns-20261128.md) §10。
+- 2026-11-28（task-100，t92f 冷救援网络修复）：t92f 冷 RAM 链首命令 `e2631rescue` 报 `lan1 up, 1000 Mbit/s` 后
+  lan1 完全静默（主机 carrier=1、ping 100% loss、`ip neigh` FAILED、HTTP 全部超时），串口无 skip 行、无 eth 重试行，
+  证明 0063 的检测未命中且 `eth_init()` 首次成功；代码复核确认 skip 分支不跳过 `zx_hw_init()`。0065 拆开板级状态与
+  时钟状态（pinmux/GPIO 每次 boot 重放；`e2631netstart.h` 纯决策 helper），0066 在编程过时钟树后让以太网 start 先
+  `phy_reset()` 再自协商（`e2631_net_refclk_reprogrammed()`）。66 patches / tree
+  `c910cd5c3fca4e6e9408b15de1fb76b9688ab4a0`；fixture netstart 13 + task-100 契约 25；checkpatch 0065/0066 各 0/0；
+  构建由 task-92 第七次统一构建执行，真机 t92g 零写复测待 verify-docs。证据
+  [evidence/uboot-coldrescue-net-t92f-20261128.md](../evidence/uboot-coldrescue-net-t92f-20261128.md)。
