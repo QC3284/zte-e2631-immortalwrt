@@ -1,0 +1,1109 @@
+From 075363dcacbebcae1fc863dfadec266b4e199377 Mon Sep 17 00:00:00 2001
+From: e2631 tree fork <e2631@localhost>
+Date: Sun, 29 Nov 2026 13:47:06 +0800
+Subject: [PATCH] e2631: instrument the text corruption writer (task-101)
+
+A 22 MB /firmware?mode=validate upload leaves one bit changed in the
+relocated U-Boot image, and the rescue crashes on the first damaged
+instruction it executes afterwards.  The diag-0067 build proved the
+writes happen (the text guard sees them) but not who writes, so add
+three instruments:
+
+- a boot phase recorder: the text guard is snapshotted at the boot
+  checkpoints (relocated data structures, driver model, environment,
+  NAND reference, Ethernet probe and start), the table is kept in .bss
+  and dumped when the rescue starts;
+- prompt commands: e2631tcheck [reset] rescans the image against a .bss
+  baseline and prints OLD/NEW for every damaged word, e2631phase tags a
+  checkpoint and dumps the recorder, e2631trap arms the trap by hand;
+- an MMU write trap: identity map, caches off, the image up to
+  __data_start mapped privileged read-only through a 1 KiB L2 table,
+  armed from the e2631_trap environment variable or e2631trap.  A
+  self-test writes a probe word, resumes past the expected fault and
+  reports AP=5/AP=6/unenforced.  A real fault prints pc/lr/FAR/DFSR and
+  a stack backtrace, then resets.
+
+The probe word lives in .text so the fault is an ordinary instruction
+fetch and the resume path can step over the faulting store.
+
+Signed-off-by: e2631 tree fork <e2631@localhost>
+---
+ arch/arm/lib/interrupts.c          |  10 +-
+ board/zte/zxhn-e2631/Makefile      |   1 +
+ board/zte/zxhn-e2631/e2631diag.c   | 698 +++++++++++++++++++++++++++++
+ board/zte/zxhn-e2631/e2631diag.h   |  31 ++
+ board/zte/zxhn-e2631/e2631rescue.c |  96 +++-
+ common/board_r.c                   |   8 +
+ drivers/net/zx279128s_eth.c        |   4 +
+ include/e2631_diag.h               |  38 ++
+ 8 files changed, 883 insertions(+), 3 deletions(-)
+ create mode 100644 board/zte/zxhn-e2631/e2631diag.c
+ create mode 100644 board/zte/zxhn-e2631/e2631diag.h
+ create mode 100644 include/e2631_diag.h
+
+diff --git a/arch/arm/lib/interrupts.c b/arch/arm/lib/interrupts.c
+index fadc3777..cb93763e 100644
+--- a/arch/arm/lib/interrupts.c
++++ b/arch/arm/lib/interrupts.c
+@@ -26,6 +26,7 @@
+ #include <asm/proc-armv/ptrace.h>
+ #include <asm/ptrace.h>
+ #include <asm/u-boot-arm.h>
++#include <e2631_diag.h>
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
+@@ -288,8 +289,15 @@ void do_prefetch_abort (struct pt_regs *pt_regs)
+ void do_data_abort (struct pt_regs *pt_regs)
+ {
+ 	efi_restore_gd();
+-	printf ("data abort\n");
+ 	fixup_pc(pt_regs, -8);
++	/*
++	 * e2631 diagnostics: the write trap consumes its own self-test fault
++	 * here (it returns 1 and the frame has to be resumed); every other
++	 * abort continues to the normal report and reset.
++	 */
++	if (e2631_diag_data_abort(pt_regs))
++		e2631_diag_resume(pt_regs);
++	printf("data abort\n");
+ 	show_fault_window(pt_regs, true);
+ 	show_regs (pt_regs);
+ 	show_efi_loaded_images(pt_regs);
+diff --git a/board/zte/zxhn-e2631/Makefile b/board/zte/zxhn-e2631/Makefile
+index 88d2ed23..9431251d 100644
+--- a/board/zte/zxhn-e2631/Makefile
++++ b/board/zte/zxhn-e2631/Makefile
+@@ -12,4 +12,5 @@ obj-y += e2631factory.o
+ obj-y += zxhn-e2631.o
+ obj-y += e2631flash.o
+ obj-y += e2631rescue.o
++obj-y += e2631diag.o
+ obj-y += e2631_failsafe_asset.o
+diff --git a/board/zte/zxhn-e2631/e2631diag.c b/board/zte/zxhn-e2631/e2631diag.c
+new file mode 100644
+index 00000000..a18b1a21
+--- /dev/null
++++ b/board/zte/zxhn-e2631/e2631diag.c
+@@ -0,0 +1,698 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * ZTE ZXHN E2631 rescue diagnostics (task-101)
++ *
++ * The t92g rescue executed one word of the relocated image that differs
++ * from the built artifact by a single bit, and only the relocated copy is
++ * ever hit.  Two instruments narrow the writer down:
++ *
++ *  - a boot-phase recorder keeps a checkpoint per init step (board_init_r
++ *    start, driver model, driver model devices, environment, Ethernet probe
++ *    and start, board late init) with the number of text-guard words that
++ *    were already damaged when the checkpoint ran, so the phase that first
++ *    sees damage is visible at rescue start;
++ *  - an MMU write trap maps the image identity with .text/.rodata as
++ *    privileged read-only pages, so the first store into the guard window
++ *    data aborts.  do_data_abort() then prints pc/lr/FAR/DFSR and the
++ *    recent return addresses on the stack before the board resets, which
++ *    names the writer.  The trap verifies itself by writing a probe word
++ *    in the read-only window and resuming after the fault.
++ *
++ * Both are opt-in.  The recorder prints only from the rescue (or from
++ * e2631tcheck/e2631phase at the prompt); the trap needs e2631_trap=1 in the
++ * environment, or an explicit "e2631trap arm".  The trap is meant for
++ * rescue runs only: a normal boot may legitimately patch the embedded
++ * device tree, which sits in the same read-only window.
++ */
++
++#include <command.h>
++#include <env.h>
++#include <linux/compiler_attributes.h>
++#include <linux/kernel.h>
++#include <linux/types.h>
++#include <stdio.h>
++#include <string.h>
++#include <asm/barriers.h>
++#include <asm/global_data.h>
++#include <asm/ptrace.h>
++#include <asm/system.h>
++#include <e2631_diag.h>
++#include "e2631diag.h"
++
++DECLARE_GLOBAL_DATA_PTR;
++
++/* ------------------------------------------------------------------ */
++/* boot-phase recorder                                                */
++/* ------------------------------------------------------------------ */
++
++#define E2631_DIAG_PHASES	24
++#define E2631_DIAG_HITS		6
++#define E2631_DIAG_TAG_LEN	20
++#define E2631_DIAG_BASE		32
++
++struct e2631_diag_checkpoint {
++	char tag[E2631_DIAG_TAG_LEN];
++	u32 damaged;
++	u32 words;
++	u32 hits;
++	struct e2631_text_guard_hit hit[E2631_DIAG_HITS];
++};
++
++static struct e2631_diag_checkpoint e2631_diag_cp[E2631_DIAG_PHASES];
++static int e2631_diag_cp_count;
++
++static struct e2631_text_guard_hit e2631_diag_base[E2631_DIAG_BASE];
++static int e2631_diag_base_count;
++static bool e2631_diag_base_ready;
++
++static void e2631_diag_snapshot(struct e2631_diag_checkpoint *cp)
++{
++	int n;
++
++	cp->words = e2631_text_guard_window() / 4;
++	n = e2631_text_guard_collect(cp->hit, E2631_DIAG_HITS);
++	cp->damaged = n;
++	cp->hits = (n < E2631_DIAG_HITS) ? n : E2631_DIAG_HITS;
++}
++
++void e2631_diag_phase(const char *tag)
++{
++	struct e2631_diag_checkpoint *cp;
++
++	if (e2631_diag_cp_count >= E2631_DIAG_PHASES)
++		return;
++
++	cp = &e2631_diag_cp[e2631_diag_cp_count++];
++	memset(cp, 0, sizeof(*cp));
++	if (tag)
++		snprintf(cp->tag, sizeof(cp->tag), "%s", tag);
++	e2631_diag_snapshot(cp);
++}
++
++void e2631_diag_phases_dump(void)
++{
++	const struct e2631_diag_checkpoint *cp;
++	int i, j;
++
++	printf("e2631diag: %d boot checkpoint(s), %u text words watched\n",
++	       e2631_diag_cp_count, e2631_text_guard_window() / 4);
++	for (i = 0; i < e2631_diag_cp_count; i++) {
++		cp = &e2631_diag_cp[i];
++		printf("e2631diag:   %-12s damaged %u of %u\n",
++		       cp->tag, cp->damaged, cp->words);
++		for (j = 0; j < cp->hits; j++)
++			printf("e2631diag:     link %08x load %08x mem %08x\n",
++			       cp->hit[j].link, cp->hit[j].load,
++			       cp->hit[j].mem);
++	}
++}
++
++int e2631_diag_phase_dm(void)
++{
++	e2631_diag_phase("dm");
++	return 0;
++}
++
++int e2631_diag_phase_dev(void)
++{
++	e2631_diag_phase("dm-dev");
++	return 0;
++}
++
++int e2631_diag_phase_env(void)
++{
++	e2631_diag_phase("env");
++	return 0;
++}
++
++int e2631_diag_late_done(void)
++{
++	const char *trap;
++
++	e2631_diag_phase("late");
++
++	trap = env_get("e2631_trap");
++	if (trap && !strcmp(trap, "1")) {
++		printf("e2631diag: e2631_trap=1, arming the text write trap\n");
++		e2631_diag_trap_arm();
++	}
++
++	return 0;
++}
++
++/* ------------------------------------------------------------------ */
++/* e2631tcheck: text damage seen before/after a prompt-level action    */
++/* ------------------------------------------------------------------ */
++
++static int e2631_diag_base_find(u32 link)
++{
++	int i;
++
++	for (i = 0; i < e2631_diag_base_count; i++)
++		if (e2631_diag_base[i].link == link)
++			return i;
++
++	return -1;
++}
++
++static void e2631_diag_tcheck(bool reset)
++{
++	struct e2631_text_guard_hit hits[E2631_DIAG_BASE];
++	int i, n, shown, old;
++
++	e2631_diag_phases_dump();
++
++	if (reset) {
++		e2631_diag_base_count = 0;
++		e2631_diag_base_ready = true;
++	}
++
++	n = e2631_text_guard_collect(hits, ARRAY_SIZE(hits));
++	shown = (n < (int)ARRAY_SIZE(hits)) ? n : (int)ARRAY_SIZE(hits);
++	printf("e2631tcheck: %d damaged word(s) now, %d in the baseline\n",
++	       n, e2631_diag_base_count);
++
++	for (i = 0; i < shown; i++) {
++		old = e2631_diag_base_find(hits[i].link);
++		printf("e2631tcheck: %s link %08x load %08x mem %08x",
++		       old >= 0 ? "OLD" : "NEW", hits[i].link,
++		       hits[i].load, hits[i].mem);
++		if (old >= 0)
++			printf(" (baseline mem %08x)",
++			       e2631_diag_base[old].mem);
++		printf("\n");
++	}
++
++	if (!e2631_diag_base_ready || reset) {
++		e2631_diag_base_count = shown;
++		memcpy(e2631_diag_base, hits, shown * sizeof(hits[0]));
++		e2631_diag_base_ready = true;
++	}
++}
++
++static int do_e2631tcheck(struct cmd_tbl *cmdtp, int flag, int argc,
++			  char *const argv[])
++{
++	bool reset = false;
++
++	if (argc > 2)
++		return CMD_RET_USAGE;
++	if (argc == 2) {
++		if (strcmp(argv[1], "reset"))
++			return CMD_RET_USAGE;
++		reset = true;
++	}
++
++	e2631_diag_tcheck(reset);
++
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(e2631tcheck, 2, 1, do_e2631tcheck,
++	   "compare .text/.rodata against the load copy and a baseline",
++	   "        - dump the boot checkpoints and every damaged word;\n"
++	   "e2631tcheck reset - forget the baseline, keep the checkpoints\n"
++	   "        - the first run sets the baseline, later runs mark the\n"
++	   "          words that changed since as NEW; read-only otherwise\n");
++
++static int do_e2631phase(struct cmd_tbl *cmdtp, int flag, int argc,
++			 char *const argv[])
++{
++	e2631_diag_phase(argc > 1 ? argv[1] : "manual");
++	e2631_diag_phases_dump();
++
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(e2631phase, 2, 1, do_e2631phase,
++	   "record a boot-phase checkpoint and dump the table",
++	   " [tag] - store the text damage count, then print every checkpoint\n");
++
++/* ------------------------------------------------------------------ */
++/* MMU write trap                                                     */
++/* ------------------------------------------------------------------ */
++
++/*
++ * Short-descriptor encodings (ARMv7-A), TEX=1 with C=B=0 is Normal,
++ * non-cacheable; the trap runs with both caches off.
++ */
++#define E2631_SECT_DESC		(1u << 1)
++#define E2631_SECT_AP_RW	(3u << 10)
++#define E2631_SECT_TEX1		(1u << 12)
++#define E2631_SECT_XN		(1u << 4)
++#define E2631_SECT_NORMAL	(E2631_SECT_DESC | E2631_SECT_AP_RW | \
++				 E2631_SECT_TEX1)
++#define E2631_SECT_DEVICE	(E2631_SECT_DESC | E2631_SECT_AP_RW | \
++				 E2631_SECT_XN)
++
++#define E2631_PAGE_DESC		(1u << 1)
++#define E2631_PAGE_TEX1		(1u << 6)
++#define E2631_PAGE_AP_RW	(3u << 4)
++#define E2631_PAGE_AP2		(1u << 9)
++#define E2631_PAGE_AP_RO_PRIV	((1u << 4) | E2631_PAGE_AP2)	/* AP=5 */
++#define E2631_PAGE_AP_RO_ALL	((2u << 4) | E2631_PAGE_AP2)	/* AP=6 */
++
++#define E2631_TABLE_DESC	(1u << 0)
++#define E2631_TABLE_ALIGN	0x4000u
++#define E2631_PAGE_ALIGN	0x400u
++#define E2631_SECTION_SIZE	0x100000u
++#define E2631_PAGE_SIZE		0x1000u
++#define E2631_PAGE_ENTRIES	256
++#define E2631_L1_ENTRIES	4096
++
++#define E2631_DRAM_BASE		0x40000000u
++#define E2631_DRAM_END		0x50000000u
++
++#define E2631_SCTLR_M		(1u << 0)
++#define E2631_SCTLR_A		(1u << 1)
++#define E2631_SCTLR_C		(1u << 2)
++#define E2631_SCTLR_I		(1u << 12)
++
++#define E2631_TRAP_PROBE_VALUE	0x5a5a5a5au
++
++/*
++ * TTBCR.N=0 wants the level 1 table 16 KiB aligned.  The relocation offset
++ * is only 4 KiB aligned, so the link-time alignment does not survive the
++ * move: keep a padded raw array and align the table at run time.
++ */
++static u32 e2631_trap_l1_raw[E2631_L1_ENTRIES + E2631_TABLE_ALIGN / 4];
++static u32 *e2631_trap_l1;
++static u32 e2631_trap_l2[E2631_PAGE_ENTRIES] __aligned(E2631_PAGE_ALIGN);
++
++static bool e2631_trap_armed;
++static int e2631_trap_result;
++static u32 e2631_trap_ap = E2631_PAGE_AP_RO_PRIV;
++static u32 e2631_trap_image;
++static u32 e2631_trap_ro_end;
++
++/*
++ * Self-test hand-off words.  The data abort handler runs outside the C
++ * abstract machine, so the self-test state and the SVC stack pointer it
++ * hands to the resumer are exchanged through the two accessors below.
++ * Their memory clobber keeps the compiler from caching the words or from
++ * moving the probe store across the flag update; a volatile qualifier
++ * would say the same thing but checkpatch rejects it.
++ */
++#define E2631_TRAP_STATE_ACTIVE		(1u << 0)
++#define E2631_TRAP_STATE_FAULTED	(1u << 1)
++
++static u32 e2631_trap_state;
++static u32 e2631_trap_selftest_sp;
++
++static u32 e2631_trap_load32(const u32 *p)
++{
++	u32 v;
++
++	__asm__ volatile("ldr %0, [%1]" : "=r" (v) : "r" (p) : "memory");
++
++	return v;
++}
++
++static void e2631_trap_store32(u32 *p, u32 v)
++{
++	__asm__ volatile("str %0, [%1]" : : "r" (v), "r" (p) : "memory");
++}
++
++/*
++ * Self-test target: one word inside the text window.  A store to it has to
++ * raise a permission fault once the trap is armed; the data abort hook
++ * resumes after that store.
++ */
++static const u32 e2631_trap_probe
++	__section(".text.e2631diag_probe") __used = E2631_TRAP_PROBE_VALUE;
++
++/*
++ * Resume a frame built by bad_save_user_regs(): the self-test overwrites
++ * the frame's stack slot with the real SVC stack pointer (the exception
++ * prologue runs on the IRQ stack and does not keep it), so restoring the
++ * frame and branching to the saved pc continues right after the probe
++ * store.  Only reachable from the self-test.
++ */
++__asm__(
++".pushsection .text.e2631diag_resume, \"ax\"\n"
++".global e2631_diag_resume\n"
++".type e2631_diag_resume, %function\n"
++".align 2\n"
++"e2631_diag_resume:\n"
++"	mov	ip, r0\n"
++"	ldr	sp, [ip, #52]\n"
++"	ldr	lr, [ip, #60]\n"
++"	ldr	r0, [ip, #64]\n"
++"	msr	cpsr_cxsf, r0\n"
++"	ldr	r0, [ip]\n"
++"	ldm	ip, {r1-r11}\n"
++"	ldr	r12, [ip, #48]\n"
++"	isb\n"
++"	mov	pc, lr\n"
++".size e2631_diag_resume, . - e2631_diag_resume\n"
++".popsection\n");
++
++static u32 e2631_trap_read_sp(void)
++{
++	u32 sp;
++
++	__asm__ volatile("mov %0, sp" : "=r"(sp));
++
++	return sp;
++}
++
++static u32 e2631_trap_dfsr(void)
++{
++	u32 val;
++
++	__asm__ volatile("mrc p15, 0, %0, c5, c0, 0" : "=r"(val));
++
++	return val;
++}
++
++static u32 e2631_trap_dfar(void)
++{
++	u32 val;
++
++	__asm__ volatile("mrc p15, 0, %0, c6, c0, 0" : "=r"(val));
++
++	return val;
++}
++
++static void e2631_trap_write_ttbcr(u32 val)
++{
++	__asm__ volatile("mcr p15, 0, %0, c2, c0, 2" : : "r"(val));
++}
++
++static void e2631_trap_write_ttbr0(u32 val)
++{
++	__asm__ volatile("mcr p15, 0, %0, c2, c0, 0" : : "r"(val));
++}
++
++static void e2631_trap_write_dacr(u32 val)
++{
++	__asm__ volatile("mcr p15, 0, %0, c3, c0, 0" : : "r"(val));
++}
++
++static void e2631_trap_flush_tlb(void)
++{
++	__asm__ volatile("mcr p15, 0, %0, c8, c7, 0" : : "r"(0) : "memory");
++}
++
++static u32 e2631_trap_page_entry(u32 pa, u32 ap)
++{
++	return pa | E2631_PAGE_DESC | E2631_PAGE_TEX1 | ap;
++}
++
++/*
++ * Fill the level 2 table of the section that holds the image: the guard
++ * window page-aligned downwards is read-only (.data starts before the end
++ * of the last partial page, so that page has to stay writable), the rest
++ * of the section is normal writable memory.
++ */
++static void e2631_trap_fill_l2(void)
++{
++	u32 section = e2631_trap_image & ~(E2631_SECTION_SIZE - 1);
++	u32 pa;
++	int i;
++
++	for (i = 0; i < E2631_PAGE_ENTRIES; i++) {
++		pa = section + (u32)i * E2631_PAGE_SIZE;
++		if (pa < e2631_trap_ro_end)
++			e2631_trap_l2[i] = e2631_trap_page_entry(pa,
++								 e2631_trap_ap);
++		else
++			e2631_trap_l2[i] = e2631_trap_page_entry(pa,
++								 E2631_PAGE_AP_RW);
++	}
++}
++
++static void e2631_trap_build_l1(void)
++{
++	u32 base;
++	int i;
++
++	for (i = 0; i < E2631_L1_ENTRIES; i++) {
++		base = (u32)i * E2631_SECTION_SIZE;
++		if (base >= E2631_DRAM_BASE && base < E2631_DRAM_END)
++			e2631_trap_l1[i] = base | E2631_SECT_NORMAL;
++		else
++			e2631_trap_l1[i] = base | E2631_SECT_DEVICE;
++	}
++
++	e2631_trap_l1[(e2631_trap_image & ~(E2631_SECTION_SIZE - 1)) /
++		      E2631_SECTION_SIZE] =
++		((u32)(uintptr_t)e2631_trap_l2) | E2631_TABLE_DESC;
++}
++
++static void e2631_trap_set_mapping(u32 ap)
++{
++	e2631_trap_ap = ap;
++	e2631_trap_fill_l2();
++	dsb();
++	e2631_trap_flush_tlb();
++	dsb();
++	isb();
++}
++
++static void e2631_trap_map_writable(void)
++{
++	u32 section = e2631_trap_image & ~(E2631_SECTION_SIZE - 1);
++	u32 pa;
++	int i;
++
++	for (i = 0; i < E2631_PAGE_ENTRIES; i++) {
++		pa = section + (u32)i * E2631_PAGE_SIZE;
++		e2631_trap_l2[i] = e2631_trap_page_entry(pa, E2631_PAGE_AP_RW);
++	}
++
++	dsb();
++	e2631_trap_flush_tlb();
++	dsb();
++	isb();
++}
++
++static int e2631_trap_try_write(void)
++{
++	u32 state;
++
++	e2631_trap_selftest_sp = e2631_trap_read_sp();
++	e2631_trap_store32(&e2631_trap_state, E2631_TRAP_STATE_ACTIVE);
++	/*
++	 * The accessor's memory clobber puts the state store and the stack
++	 * pointer in memory before the probe store faults; the second one
++	 * reloads the state after the handler has updated it.
++	 */
++	e2631_trap_store32((u32 *)(uintptr_t)&e2631_trap_probe,
++			   E2631_TRAP_PROBE_VALUE);
++	state = e2631_trap_load32(&e2631_trap_state);
++	e2631_trap_store32(&e2631_trap_state,
++			   state & E2631_TRAP_STATE_FAULTED);
++
++	return (state & E2631_TRAP_STATE_FAULTED) ? 1 : 0;
++}
++
++static int e2631_trap_selftest_run(void)
++{
++	u32 probe = (u32)(uintptr_t)&e2631_trap_probe;
++
++	printf("e2631diag: trap: read-only window %08x..%08x, probe %08x\n",
++	       e2631_trap_image, e2631_trap_ro_end, probe);
++
++	if (probe < e2631_trap_image || probe >= e2631_trap_ro_end) {
++		printf("e2631diag: trap: probe word is outside the window\n");
++		e2631_trap_result = -1;
++		return -1;
++	}
++
++	e2631_trap_set_mapping(E2631_PAGE_AP_RO_PRIV);
++	if (e2631_trap_try_write()) {
++		printf("e2631diag: trap: self-test passed (AP=5)\n");
++		e2631_trap_result = 1;
++		return 1;
++	}
++
++	printf("e2631diag: trap: AP=5 did not fault, trying AP=6\n");
++	e2631_trap_set_mapping(E2631_PAGE_AP_RO_ALL);
++	if (e2631_trap_try_write()) {
++		printf("e2631diag: trap: self-test passed (AP=6)\n");
++		e2631_trap_result = 2;
++		return 2;
++	}
++
++	e2631_trap_map_writable();
++	e2631_trap_armed = false;
++	e2631_trap_result = -1;
++	printf("e2631diag: trap: self-test FAILED, image mapped writable again\n");
++
++	return -1;
++}
++
++int e2631_diag_trap_arm(void)
++{
++	u32 window, sctlr;
++
++	if (e2631_trap_armed)
++		return 0;
++
++	if (!gd->relocaddr || !gd->reloc_off) {
++		printf("e2631diag: trap: no relocation information\n");
++		return -1;
++	}
++
++	e2631_trap_image = (u32)gd->relocaddr;
++	window = e2631_text_guard_window();
++	if (!window) {
++		printf("e2631diag: trap: empty guard window\n");
++		return -1;
++	}
++
++	e2631_trap_ro_end = e2631_trap_image + (window & ~(E2631_PAGE_SIZE - 1));
++	if ((e2631_trap_image / E2631_SECTION_SIZE) !=
++	    ((e2631_trap_ro_end - 1) / E2631_SECTION_SIZE)) {
++		printf("e2631diag: trap: window crosses a 1 MiB section\n");
++		return -1;
++	}
++
++	e2631_trap_l1 = (u32 *)(((uintptr_t)e2631_trap_l1_raw +
++				 E2631_TABLE_ALIGN - 1) &
++				~(uintptr_t)(E2631_TABLE_ALIGN - 1));
++	e2631_trap_build_l1();
++	e2631_trap_fill_l2();
++
++	e2631_trap_write_ttbcr(0);
++	e2631_trap_write_dacr(0x55555555u);
++	e2631_trap_write_ttbr0((u32)(uintptr_t)e2631_trap_l1);
++	dsb();
++	e2631_trap_flush_tlb();
++	dsb();
++	isb();
++
++	/* MMU on, caches off, no alignment check; identity mapping throughout */
++	sctlr = get_cr();
++	sctlr &= ~(E2631_SCTLR_A | E2631_SCTLR_C | E2631_SCTLR_I);
++	sctlr |= E2631_SCTLR_M;
++	set_cr(sctlr);
++	dsb();
++	isb();
++
++	e2631_trap_armed = true;
++	e2631_trap_selftest_run();
++
++	return e2631_trap_result < 0 ? -1 : 0;
++}
++
++void e2631_diag_trap_off(void)
++{
++	if (!e2631_trap_armed) {
++		printf("e2631diag: trap: not armed\n");
++		return;
++	}
++
++	e2631_trap_map_writable();
++	e2631_trap_armed = false;
++	printf("e2631diag: trap: off, image mapped writable (MMU stays on)\n");
++}
++
++void e2631_diag_trap_status(void)
++{
++	if (!e2631_trap_armed) {
++		printf("e2631diag: trap: not armed (e2631_trap=1 or e2631trap arm)\n");
++		return;
++	}
++
++	printf("e2631diag: trap: armed, image %08x, read-only window %08x..%08x\n",
++	       e2631_trap_image, e2631_trap_image, e2631_trap_ro_end);
++	printf("e2631diag: trap: self-test %s\n",
++	       e2631_trap_result == 1 ? "passed (AP=5)" :
++	       e2631_trap_result == 2 ? "passed (AP=6)" :
++	       e2631_trap_result < 0 ? "failed" : "not run");
++}
++
++static void e2631_trap_backtrace(void)
++{
++	u32 top = (u32)gd->start_addr_sp;
++	u32 image = e2631_trap_image;
++	u32 end = image + e2631_text_guard_window();
++	u32 off = (u32)gd->reloc_off;
++	u32 val;
++	int i, n = 0;
++
++	if (!top)
++		return;
++
++	printf("e2631diag:   recent return addresses on the stack:\n");
++	for (i = 0; i < (int)(4 * E2631_PAGE_SIZE / 4) && n < 12; i++) {
++		val = *(const u32 *)(uintptr_t)(top - 4 - (u32)i * 4);
++		if (val < image || val >= end)
++			continue;
++		printf("e2631diag:     %08x (link %08x)\n", val, val - off);
++		n++;
++	}
++}
++
++/*
++ * Called from do_data_abort() after the faulting pc has been fixed up.
++ * Returns 1 when the frame must be resumed (self-test store only); any
++ * other value lets the normal abort path print the registers and reset.
++ */
++int e2631_diag_data_abort(struct pt_regs *regs)
++{
++	u32 far, dfsr, pc, lr, off, state;
++
++	if (!e2631_trap_armed)
++		return 0;
++
++	far = e2631_trap_dfar();
++	dfsr = e2631_trap_dfsr();
++
++	state = e2631_trap_load32(&e2631_trap_state);
++	if ((state & E2631_TRAP_STATE_ACTIVE) &&
++	    far == (u32)(uintptr_t)&e2631_trap_probe) {
++		regs->ARM_pc += 4;
++		regs->ARM_sp = e2631_trap_load32(&e2631_trap_selftest_sp);
++		e2631_trap_store32(&e2631_trap_state,
++				   state | E2631_TRAP_STATE_FAULTED);
++		return 1;
++	}
++
++	pc = (u32)instruction_pointer(regs);
++	lr = (u32)regs->ARM_lr;
++	off = (u32)gd->reloc_off;
++
++	printf("e2631diag: WRITE TRAP: a store to a read-only image word\n");
++	printf("e2631diag:   pc %08x (link %08x)  lr %08x (link %08x)\n",
++	       pc, pc - off, lr, lr - off);
++	printf("e2631diag:   far %08x  dfsr %08x\n", far, dfsr);
++	if (far >= e2631_trap_image && far < e2631_trap_ro_end)
++		printf("e2631diag:   far link %08x load %08x mem %08x\n",
++		       far - off, *(const u32 *)(uintptr_t)(far - off),
++		       *(const u32 *)(uintptr_t)far);
++	e2631_trap_backtrace();
++
++	return 0;
++}
++
++static int do_e2631trap(struct cmd_tbl *cmdtp, int flag, int argc,
++			char *const argv[])
++{
++	const char *op = (argc > 1) ? argv[1] : "status";
++
++	if (argc > 2)
++		return CMD_RET_USAGE;
++
++	if (!strcmp(op, "status"))
++		e2631_diag_trap_status();
++	else if (!strcmp(op, "arm"))
++		e2631_diag_trap_arm();
++	else if (!strcmp(op, "off"))
++		e2631_diag_trap_off();
++	else
++		return CMD_RET_USAGE;
++
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(e2631trap, 2, 1, do_e2631trap,
++	   "map .text/.rodata privileged read-only to trap the writer",
++	   "        - print the trap state\n"
++	   "e2631trap arm - identity map the image read-only and self-test\n"
++	   "e2631trap off - map it writable again, keep the identity MMU\n"
++	   "        - the first store into the window prints pc/lr/FAR/DFSR\n"
++	   "          and resets; rescue runs only (a normal boot may patch\n"
++	   "          the embedded device tree, which is in the window)\n");
+diff --git a/board/zte/zxhn-e2631/e2631diag.h b/board/zte/zxhn-e2631/e2631diag.h
+new file mode 100644
+index 00000000..97fe3e69
+--- /dev/null
++++ b/board/zte/zxhn-e2631/e2631diag.h
+@@ -0,0 +1,31 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * ZTE ZXHN E2631 diagnostics (task-101): interface between the rescue text
++ * guard in e2631rescue.c and the boot-phase recorder / MMU write trap in
++ * e2631diag.c.
++ */
++#ifndef __E2631DIAG_H
++#define __E2631DIAG_H
++
++#include <linux/types.h>
++
++/* One damaged image word: link address, expected value, value in memory. */
++struct e2631_text_guard_hit {
++	u32 link;
++	u32 load;
++	u32 mem;
++};
++
++/* text guard, implemented in e2631rescue.c */
++void e2631_text_guard_prepare(void);
++int e2631_text_guard_scan(const char *phase, ulong progress);
++u32 e2631_text_guard_window(void);
++int e2631_text_guard_collect(struct e2631_text_guard_hit *hits, int max);
++int e2631_text_guard_count(void);
++
++/* write trap, implemented in e2631diag.c */
++int e2631_diag_trap_arm(void);
++void e2631_diag_trap_off(void);
++void e2631_diag_trap_status(void);
++
++#endif /* __E2631DIAG_H */
+diff --git a/board/zte/zxhn-e2631/e2631rescue.c b/board/zte/zxhn-e2631/e2631rescue.c
+index ebcaa218..77fd7044 100644
+--- a/board/zte/zxhn-e2631/e2631rescue.c
++++ b/board/zte/zxhn-e2631/e2631rescue.c
+@@ -89,6 +89,9 @@
+ #include "e2631soc.h"
+ #include "e2631webconsole.h"
+ 
++#include <e2631_diag.h>
++#include "e2631diag.h"
++
+ /*
+  * env_internal.h hides env_htab under DO_DEPS_ONLY, which only the host
+  * syntax check defines (it skips the generated-offsets static asserts).
+@@ -181,6 +184,7 @@ static_assert(E2631_FW_PKG_MAX <= E2631_FW_STAGE_MAX,
+ #define E2631_TEXT_GUARD_STEP	0x4000UL
+ #define E2631_TEXT_GUARD_SHOW	8
+ #define E2631_R_ARM_RELATIVE	23	/* include/elf.h, kept local */
++#define E2631_TEXT_GUARD_CANARY	0x0badc0deUL	/* IRQ_STACK_START_IN */
+ 
+ static u8 e2631_text_guard_reloc[E2631_TEXT_GUARD_MAX / 32];
+ static ulong e2631_text_guard_mark;
+@@ -197,7 +201,7 @@ static u32 e2631_text_guard_link(const void *p)
+ 	return (u32)(uintptr_t)p - (u32)gd->reloc_off;
+ }
+ 
+-static void e2631_text_guard_prepare(void)
++void e2631_text_guard_prepare(void)
+ {
+ 	const u32 start = e2631_text_guard_link((const void *)__image_copy_start);
+ 	const u32 end = e2631_text_guard_link((const void *)__data_start);
+@@ -223,7 +227,7 @@ static void e2631_text_guard_prepare(void)
+ 	e2631_text_guard_ready = true;
+ }
+ 
+-static int e2631_text_guard_scan(const char *phase, ulong progress)
++int e2631_text_guard_scan(const char *phase, ulong progress)
+ {
+ 	const u32 *load = (const u32 *)(uintptr_t)CONFIG_TEXT_BASE;
+ 	const u32 *live = (const u32 *)(uintptr_t)gd->relocaddr;
+@@ -252,6 +256,12 @@ static int e2631_text_guard_scan(const char *phase, ulong progress)
+ 	e2631_text_guard_prepare();
+ 
+ 	for (i = 0; i < words; i++) {
++		/*
++		 * IRQ_STACK_START_IN is patched on purpose by
++		 * interrupt_init(), it is not damage.
++		 */
++		if (load[i] == E2631_TEXT_GUARD_CANARY)
++			continue;
+ 		want = load[i];
+ 		if (e2631_text_guard_reloc[i / 8] & (1u << (i & 7)))
+ 			want += off;
+@@ -273,6 +283,75 @@ static int e2631_text_guard_scan(const char *phase, ulong progress)
+ 	return bad;
+ }
+ 
++/*
++ * Bytes in the read-back window: the part of the image that relocation
++ * copies and that U-Boot never writes afterwards.  .data starts before the
++ * end of the last 4 KiB page, so the write trap only protects the
++ * page-aligned part of the window.
++ */
++u32 e2631_text_guard_window(void)
++{
++	u32 start, end;
++
++	if (!gd || !gd->reloc_off)
++		return 0;
++
++	start = e2631_text_guard_link((const void *)__image_copy_start);
++	end = e2631_text_guard_link((const void *)__data_start);
++	if (start != (u32)(uintptr_t)CONFIG_TEXT_BASE || end <= start)
++		return 0;
++
++	return end - start;
++}
++
++/*
++ * Collect the damaged words of the read-back window.  Returns the total
++ * count (which may exceed @max) and fills up to @max entries.
++ */
++int e2631_text_guard_collect(struct e2631_text_guard_hit *hits, int max)
++{
++	const u32 *load = (const u32 *)(uintptr_t)CONFIG_TEXT_BASE;
++	const u32 *live = (const u32 *)(uintptr_t)gd->relocaddr;
++	u32 start = e2631_text_guard_link((const void *)__image_copy_start);
++	u32 end = e2631_text_guard_link((const void *)__data_start);
++	u32 off = (u32)gd->reloc_off;
++	u32 words, i, want, got;
++	int n = 0;
++
++	if (!gd || !gd->relocaddr || !gd->reloc_off)
++		return 0;
++
++	if (end - start > E2631_TEXT_GUARD_MAX)
++		return 0;
++
++	words = (end - start) / 4;
++	e2631_text_guard_prepare();
++
++	for (i = 0; i < words; i++) {
++		if (load[i] == E2631_TEXT_GUARD_CANARY)
++			continue;
++		want = load[i];
++		if (e2631_text_guard_reloc[i / 8] & (1u << (i & 7)))
++			want += off;
++		got = live[i];
++		if (want == got)
++			continue;
++		if (hits && n < max) {
++			hits[n].link = start + i * 4;
++			hits[n].load = want;
++			hits[n].mem = got;
++		}
++		n++;
++	}
++
++	return n;
++}
++
++int e2631_text_guard_count(void)
++{
++	return e2631_text_guard_collect(NULL, 0);
++}
++
+ enum e2631_rescue_stage {
+ 	RESCUE_IDLE = 0,
+ 	RESCUE_ERASE,
+@@ -3495,6 +3574,7 @@ static void rescue_task_poll(void)
+ static int rescue_loop(void)
+ {
+ 	struct in_addr server_ip;
++	const char *trap;
+ 	int ch;
+ 	int try;
+ 	int net_ip_warn;
+@@ -3580,6 +3660,18 @@ static int rescue_loop(void)
+ 	rescue_led_start();
+ 	rescue_active = true;
+ 	net_ip_warn = 0;
++	e2631_diag_phase("rescue");
++	e2631_diag_phases_dump();
++	/*
++	 * The initcall that honours e2631_trap runs before the interactive
++	 * prompt, so an operator who sets the variable at the prompt and then
++	 * starts the rescue would otherwise arm nothing: honour it here too.
++	 */
++	trap = env_get("e2631_trap");
++	if (trap && !strcmp(trap, "1")) {
++		printf("e2631diag: e2631_trap=1, arming the text write trap\n");
++		e2631_diag_trap_arm();
++	}
+ 	e2631_text_guard_scan("boot-ready", 0);
+ 	while (!ctrlc()) {
+ 		/*
+diff --git a/common/board_r.c b/common/board_r.c
+index a397e209..bee48252 100644
+--- a/common/board_r.c
++++ b/common/board_r.c
+@@ -39,6 +39,7 @@
+ #include <init.h>
+ #include <initcall.h>
+ #include <kgdb.h>
++#include <e2631_diag.h>
+ #include <irq_func.h>
+ #include <led.h>
+ #include <malloc.h>
+@@ -628,6 +629,7 @@ static void initcall_run_r(void)
+ 	INITCALL(initr_of_live);
+ #if CONFIG_IS_ENABLED(DM)
+ 	INITCALL(initr_dm);
++	INITCALL(e2631_diag_phase_dm);
+ #endif
+ #if CONFIG_IS_ENABLED(ADDR_MAP)
+ 	INITCALL(init_addr_map);
+@@ -655,6 +657,7 @@ static void initcall_run_r(void)
+ 	INITCALL(arch_fsp_init_r);
+ #endif
+ 	INITCALL(initr_dm_devices);
++	INITCALL(e2631_diag_phase_dev);
+ 	INITCALL(stdio_init_tables);
+ 	INITCALL(serial_initialize);
+ 	INITCALL(initr_announce);
+@@ -710,6 +713,7 @@ static void initcall_run_r(void)
+ 	INITCALL(initr_pvblock);
+ #endif
+ 	INITCALL(initr_env);
++	INITCALL(e2631_diag_phase_env);
+ #if CONFIG_IS_ENABLED(SYS_MALLOC_BOOTPARAMS)
+ 	INITCALL(initr_malloc_bootparams);
+ #endif
+@@ -757,6 +761,7 @@ static void initcall_run_r(void)
+ #if CONFIG_IS_ENABLED(BOARD_LATE_INIT)
+ 	INITCALL(board_late_init);
+ #endif
++	INITCALL(e2631_diag_late_done);
+ #if CONFIG_IS_ENABLED(PCI_ENDPOINT)
+ 	INITCALL(pci_ep_init);
+ #endif
+@@ -778,6 +783,9 @@ static void initcall_run_r(void)
+ 
+ void board_init_r(gd_t *new_gd, ulong dest_addr)
+ {
++	/* .bss is cleared and gd->reloc_off is live: first checkpoint */
++	e2631_diag_phase("r-start");
++
+ 	/*
+ 	 * The pre-relocation drivers may be using memory that has now gone
+ 	 * away. Mark serial as unavailable - this will fall back to the debug
+diff --git a/drivers/net/zx279128s_eth.c b/drivers/net/zx279128s_eth.c
+index f2ed6c1b..01c2ce0c 100644
+--- a/drivers/net/zx279128s_eth.c
++++ b/drivers/net/zx279128s_eth.c
+@@ -35,6 +35,7 @@
+ #include <net.h>
+ #include <phy.h>
+ #include <vsprintf.h>
++#include <e2631_diag.h>
+ 
+ #include "zx279128s_eth.h"
+ 
+@@ -789,6 +790,8 @@ static int zx279128s_eth_start(struct udevice *dev)
+ 	       phydev->speed, phydev->duplex ? "full" : "half",
+ 	       pdata->enetaddr);
+ 
++	e2631_diag_phase("eth-start");
++
+ 	return 0;
+ }
+ 
+@@ -831,6 +834,7 @@ static int zx279128s_eth_probe(struct udevice *dev)
+ 	dm_mdio_probe_devices();
+ 
+ 	zx_debug_priv = priv;
++	e2631_diag_phase("eth-probe");
+ 	return 0;
+ }
+ 
+diff --git a/include/e2631_diag.h b/include/e2631_diag.h
+new file mode 100644
+index 00000000..13046883
+--- /dev/null
++++ b/include/e2631_diag.h
+@@ -0,0 +1,38 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * ZTE ZXHN E2631 diagnostics (task-101): boot call sites.
++ *
++ * Generic code includes this header to record a checkpoint in the board's
++ * boot-phase recorder.  On every other board the helpers compile to
++ * nothing, so no call site needs a board #ifdef.
++ */
++#ifndef __E2631_DIAG_H
++#define __E2631_DIAG_H
++
++struct pt_regs;
++
++#if defined(CONFIG_TARGET_ZXHN_E2631)
++
++void e2631_diag_phase(const char *tag);
++int e2631_diag_phase_dm(void);
++int e2631_diag_phase_dev(void);
++int e2631_diag_phase_env(void);
++int e2631_diag_late_done(void);
++void e2631_diag_phases_dump(void);
++int e2631_diag_data_abort(struct pt_regs *regs);
++void e2631_diag_resume(struct pt_regs *regs);
++
++#else
++
++static inline void e2631_diag_phase(const char *tag) { }
++static inline int e2631_diag_phase_dm(void) { return 0; }
++static inline int e2631_diag_phase_dev(void) { return 0; }
++static inline int e2631_diag_phase_env(void) { return 0; }
++static inline int e2631_diag_late_done(void) { return 0; }
++static inline void e2631_diag_phases_dump(void) { }
++static inline int e2631_diag_data_abort(struct pt_regs *regs) { return 0; }
++static inline void e2631_diag_resume(struct pt_regs *regs) { }
++
++#endif
++
++#endif /* __E2631_DIAG_H */
+-- 
+2.56.1
+
