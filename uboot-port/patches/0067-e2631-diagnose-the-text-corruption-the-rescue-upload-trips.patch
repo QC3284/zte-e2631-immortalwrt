@@ -1,0 +1,379 @@
+From f5eaa3bc4f9e192c172585bad01e8d5878193c34 Mon Sep 17 00:00:00 2001
+From: QC3284 <2078725082@qq.com>
+Date: Sun, 29 Nov 2026 10:33:22 +0800
+Subject: [PATCH] e2631: diagnose the text corruption the rescue upload trips
+ (task-101)
+
+The t92g rescue image sometimes executes a word that does not match the
+built image: the data abort at sha256_process+0x610 reported e59c2030
+where the artifact holds e59d2030, and the later case-B crash at
+mtk_tcp_send_data+0x10 reported f3500000 where the artifact holds
+e3500000.  Both words differ by exactly one bit, and on ARM the faulting
+pc is the precise instruction (fixup_pc -8 for a data abort, -4 for an
+undefined instruction), so something wrote into .text at run time.  The
+damage scales with the uploaded body: 1 MiB is clean, 4 MiB already
+crashes in the hash, 22 MiB in the reply path.  Every write path in the
+rescue, TCP and Ethernet code stays in its own buffer, so the writer has
+to be caught in the act.
+
+Two diagnostics, small enough for the E4 v3 size gate:
+
+- the data abort and undefined instruction handlers print DFSR/DFAR and
+  IFSR/IFAR, plus the load copy word at the same link address next to
+  the relocated word they are about to execute.  A difference between
+  the pair proves a corrupted text word and shows whether the write hit
+  the image copy before relocation as well.
+
+- a text guard walks [__image_copy_start, __data_start), compares the
+  relocated image against the load copy (adding gd->reloc_off for the
+  words .rel.dyn lists) and reports the link address, the expected word
+  and the found word.  It runs at boot-ready, on every new connection,
+  every 128 KiB of a firmware body, and before and after the SHA-256 of
+  the staged package, so the phase that introduces the corruption is
+  visible.  .data is excluded because it is mutable by design;
+  arch/arm/cpu/u-boot.lds gains __data_start for the boundary.
+
+Diagnostic only: no write path and no behaviour change when nothing is
+corrupted.  Revert with the rest of the task-101 series once the writer
+is fixed.
+
+Signed-off-by: QC3284 <2078725082@qq.com>
+---
+ arch/arm/cpu/u-boot.lds            |   2 +
+ arch/arm/lib/interrupts.c          |  91 ++++++++++++++++++++++
+ board/zte/zxhn-e2631/e2631rescue.c | 121 +++++++++++++++++++++++++++++
+ include/asm-generic/sections.h     |   3 +
+ 4 files changed, 217 insertions(+)
+
+diff --git a/arch/arm/cpu/u-boot.lds b/arch/arm/cpu/u-boot.lds
+index 98b0306f..d53b8b16 100644
+--- a/arch/arm/cpu/u-boot.lds
++++ b/arch/arm/cpu/u-boot.lds
+@@ -133,6 +133,8 @@ SECTIONS
+ 	.rodata : { *(SORT_BY_ALIGNMENT(SORT_BY_NAME(.rodata*))) }
+ 
+ 	. = ALIGN(4);
++	/* e2631 diagnostics: the text/rodata guard window ends here */
++	__data_start = .;
+ 	.data : {
+ 		*(.data*)
+ 	}
+diff --git a/arch/arm/lib/interrupts.c b/arch/arm/lib/interrupts.c
+index 333a5026..fadc3777 100644
+--- a/arch/arm/lib/interrupts.c
++++ b/arch/arm/lib/interrupts.c
+@@ -61,6 +61,95 @@ static void show_efi_loaded_images(struct pt_regs *regs)
+ 	efi_print_image_infos((void *)instruction_pointer(regs));
+ }
+ 
++/*
++ * e2631 diagnostics (task-101): the t92g rescue crash executed a word that
++ * does not match the built image, so report the fault status registers and
++ * compare the faulting window against the load copy at CONFIG_SYS_TEXT_BASE,
++ * which U-Boot never writes.  A difference is memory corruption, and the
++ * (load, mem) pair says whether the load copy was hit as well.
++ */
++#if defined(CONFIG_CPU_V7A)
++static u32 e2631_fault_dfsr(void)
++{
++	u32 val;
++
++	__asm__ volatile("mrc p15, 0, %0, c5, c0, 0" : "=r"(val));
++
++	return val;
++}
++
++static u32 e2631_fault_dfar(void)
++{
++	u32 val;
++
++	__asm__ volatile("mrc p15, 0, %0, c6, c0, 0" : "=r"(val));
++
++	return val;
++}
++
++static u32 e2631_fault_ifsr(void)
++{
++	u32 val;
++
++	__asm__ volatile("mrc p15, 0, %0, c5, c0, 1" : "=r"(val));
++
++	return val;
++}
++
++static u32 e2631_fault_ifar(void)
++{
++	u32 val;
++
++	__asm__ volatile("mrc p15, 0, %0, c6, c0, 2" : "=r"(val));
++
++	return val;
++}
++#else
++static u32 e2631_fault_dfsr(void) { return 0; }
++static u32 e2631_fault_dfar(void) { return 0; }
++static u32 e2631_fault_ifsr(void) { return 0; }
++static u32 e2631_fault_ifar(void) { return 0; }
++#endif
++
++static void show_fault_window(struct pt_regs *regs, bool data)
++{
++	unsigned long pc = instruction_pointer(regs);
++	unsigned long link, addr;
++	const u32 *mem;
++	const u32 *load;
++	int i;
++
++	if (data)
++		printf("  DFSR %08x  DFAR %08x\n", e2631_fault_dfsr(),
++		       e2631_fault_dfar());
++	else
++		printf("  IFSR %08x  IFAR %08x  DFSR %08x  DFAR %08x\n",
++		       e2631_fault_ifsr(), e2631_fault_ifar(),
++		       e2631_fault_dfsr(), e2631_fault_dfar());
++
++	if (!gd || !(gd->flags & GD_FLG_RELOC) || !gd->reloc_off)
++		return;
++	if (pc < gd->relocaddr || pc >= gd->relocaddr + 0x70000UL)
++		return;
++
++	printf("  text: link %08lx load %08x mem %08x\n",
++	       pc - gd->reloc_off,
++	       *(const u32 *)(uintptr_t)(pc - gd->reloc_off),
++	       *(const u32 *)pc);
++
++	/* the same four words before the faulting one that dump_instr shows */
++	for (i = -4; i < 0; i++) {
++		addr = pc + i * 4;
++		if (addr < gd->relocaddr)
++			continue;
++		link = addr - gd->reloc_off;
++		load = (const u32 *)(uintptr_t)link;
++		mem = (const u32 *)addr;
++		printf("  word %08lx load %08x mem %08x %s\n", link, load[0],
++		       mem[0], load[0] == mem[0] ? "" : "<-- DIFF");
++	}
++}
++
+ static void dump_instr(struct pt_regs *regs)
+ {
+ 	unsigned long addr = instruction_pointer(regs);
+@@ -166,6 +255,7 @@ void do_undefined_instruction (struct pt_regs *pt_regs)
+ 	efi_restore_gd();
+ 	printf ("undefined instruction\n");
+ 	fixup_pc(pt_regs, -4);
++	show_fault_window(pt_regs, false);
+ 	show_regs (pt_regs);
+ 	show_efi_loaded_images(pt_regs);
+ 	bad_mode ();
+@@ -200,6 +290,7 @@ void do_data_abort (struct pt_regs *pt_regs)
+ 	efi_restore_gd();
+ 	printf ("data abort\n");
+ 	fixup_pc(pt_regs, -8);
++	show_fault_window(pt_regs, true);
+ 	show_regs (pt_regs);
+ 	show_efi_loaded_images(pt_regs);
+ 	bad_mode ();
+diff --git a/board/zte/zxhn-e2631/e2631rescue.c b/board/zte/zxhn-e2631/e2631rescue.c
+index 2e0ab443..ebcaa218 100644
+--- a/board/zte/zxhn-e2631/e2631rescue.c
++++ b/board/zte/zxhn-e2631/e2631rescue.c
+@@ -66,6 +66,7 @@
+ #include <vsprintf.h>
+ #include <asm/global_data.h>
+ #include <asm/io.h>
++#include <asm/sections.h>
+ #include <linux/build_bug.h>
+ #include <linux/delay.h>
+ #include <linux/mtd/mtd.h>
+@@ -165,6 +166,113 @@ static_assert(E2631_FW_PKG_MAX <= E2631_FW_STAGE_MAX,
+ /* GET /backup streams one region in 16 KiB blocks. */
+ #define E2631_BACKUP_BLOCK	0x4000UL
+ 
++/*
++ * Diagnostics (task-101): read-back guard for the relocated image.
++ *
++ * The t92g rescue crash executed a word that differs from the built image
++ * by one bit, so something wrote into .text at run time.  The load copy at
++ * CONFIG_TEXT_BASE is never written by U-Boot, which makes it a clean
++ * reference: walking [__image_copy_start, __data_start) and comparing the
++ * relocated copy against it reports a damaged word as soon as it appears.
++ * Words listed in .rel.dyn are expected to differ by gd->reloc_off; .data
++ * is mutable by design and therefore not part of the window.
++ */
++#define E2631_TEXT_GUARD_MAX	0x60000UL
++#define E2631_TEXT_GUARD_STEP	0x4000UL
++#define E2631_TEXT_GUARD_SHOW	8
++#define E2631_R_ARM_RELATIVE	23	/* include/elf.h, kept local */
++
++static u8 e2631_text_guard_reloc[E2631_TEXT_GUARD_MAX / 32];
++static ulong e2631_text_guard_mark;
++static bool e2631_text_guard_ready;
++
++/*
++ * The section symbols below are absolute addresses in the link image; their
++ * occurrences in .text literal pools carry R_ARM_RELATIVE entries, so at run
++ * time the value read here is the relocated address.  Subtract the relocation
++ * offset to get the address inside the load copy, which U-Boot leaves intact.
++ */
++static u32 e2631_text_guard_link(const void *p)
++{
++	return (u32)(uintptr_t)p - (u32)gd->reloc_off;
++}
++
++static void e2631_text_guard_prepare(void)
++{
++	const u32 start = e2631_text_guard_link((const void *)__image_copy_start);
++	const u32 end = e2631_text_guard_link((const void *)__data_start);
++	const u32 *rel = (const u32 *)(uintptr_t)
++		e2631_text_guard_link((const void *)__rel_dyn_start);
++	const u32 *rel_end = (const u32 *)(uintptr_t)
++		e2631_text_guard_link((const void *)__rel_dyn_end);
++	u32 addr, word;
++
++	if (e2631_text_guard_ready)
++		return;
++
++	for (; rel < rel_end; rel += 2) {
++		addr = rel[0];
++		if ((rel[1] & 0xff) != E2631_R_ARM_RELATIVE)
++			continue;
++		if (addr < start || addr >= end)
++			continue;
++		word = (addr - start) / 4;
++		e2631_text_guard_reloc[word / 8] |= 1u << (word & 7);
++	}
++
++	e2631_text_guard_ready = true;
++}
++
++static int e2631_text_guard_scan(const char *phase, ulong progress)
++{
++	const u32 *load = (const u32 *)(uintptr_t)CONFIG_TEXT_BASE;
++	const u32 *live = (const u32 *)(uintptr_t)gd->relocaddr;
++	const u32 start = e2631_text_guard_link((const void *)__image_copy_start);
++	const u32 end = e2631_text_guard_link((const void *)__data_start);
++	const u32 off = (u32)gd->reloc_off;
++	u32 words = (end - start) / 4;
++	u32 bad = 0;
++	u32 i, want, got, link;
++
++	if (!gd->relocaddr || !gd->reloc_off)
++		return 0;
++
++	if (start != (u32)(uintptr_t)CONFIG_TEXT_BASE) {
++		printf("e2631rescue: TEXT GUARD: unexpected link base %08x\n",
++		       start);
++		return 0;
++	}
++
++	if (end - start > E2631_TEXT_GUARD_MAX) {
++		printf("e2631rescue: TEXT GUARD window too large (%u bytes)\n",
++		       end - start);
++		return 0;
++	}
++
++	e2631_text_guard_prepare();
++
++	for (i = 0; i < words; i++) {
++		want = load[i];
++		if (e2631_text_guard_reloc[i / 8] & (1u << (i & 7)))
++			want += off;
++		got = live[i];
++		if (want == got)
++			continue;
++		bad++;
++		if (bad <= E2631_TEXT_GUARD_SHOW) {
++			link = start + i * 4;
++			printf("e2631rescue: TEXT GUARD %s (%lu): link %08x load %08x mem %08x\n",
++			       phase, progress, link, want, got);
++		}
++	}
++
++	if (bad)
++		printf("e2631rescue: TEXT GUARD %s (%lu): %u word(s) damaged of %u\n",
++		       phase, progress, bad, words);
++
++	return bad;
++}
++
+ enum e2631_rescue_stage {
+ 	RESCUE_IDLE = 0,
+ 	RESCUE_ERASE,
+@@ -668,6 +776,7 @@ static int rescue_reply(struct e2631_rescue_conn *c, int code,
+ {
+ 	int n;
+ 
++	e2631_text_guard_scan("pre-reply", code);
+ 	n = snprintf((char *)c->out, sizeof(c->out),
+ 		     "HTTP/1.1 %d %s\r\n"
+ 		     "Server: e2631rescue\r\n"
+@@ -2213,11 +2322,13 @@ static void rescue_firmware_body_complete(struct e2631_rescue_conn *c)
+ 	u32 len = c->content_len;
+ 	int ret, n;
+ 
++	e2631_text_guard_scan("pre-hash", len);
+ 	if (rescue_sha256(img, len, E2631_FW_STAGE_ADDR, E2631_FW_STAGE_MAX,
+ 			  computed)) {
+ 		rescue_error_reply(c, "cannot hash the firmware buffer");
+ 		return;
+ 	}
++	e2631_text_guard_scan("post-hash", len);
+ 	printf("e2631rescue: received %u firmware bytes, sha256 %s\n", len,
+ 	       computed);
+ 
+@@ -2258,6 +2369,7 @@ static void rescue_firmware_body_complete(struct e2631_rescue_conn *c)
+ 			 sizeof(rescue_status.sha_state), "absent");
+ 	}
+ 
++	e2631_text_guard_scan("pre-validate", len);
+ 	ret = e2631_fwslot_validate(img, len, c->fw_slot_sel, &val, err,
+ 				    sizeof(err));
+ 	if (ret) {
+@@ -2370,6 +2482,12 @@ static void rescue_body_bytes(struct e2631_rescue_conn *c, const u8 *data,
+ 		c->body_len += len;
+ 	}
+ 
++	if (c->upload_kind == UPLOAD_FIRMWARE &&
++	    c->body_len >= e2631_text_guard_mark + E2631_TEXT_GUARD_STEP) {
++		e2631_text_guard_mark = c->body_len;
++		e2631_text_guard_scan("firmware-body", c->body_len);
++	}
++
+ 	if (c->body_len < c->content_len)
+ 		return;
+ 
+@@ -3119,6 +3237,8 @@ static void rescue_tcp_cb(struct mtk_tcp_cb_data *cbd)
+ 		}
+ 		c->conn = cbd->conn;
+ 		mtk_tcp_conn_set_pdata(cbd->conn, c);
++		e2631_text_guard_mark = 0;
++		e2631_text_guard_scan("new-conn", 0);
+ 		return;
+ 	case MTK_TCP_CB_DATA_RCVD:
+ 		if (!c)
+@@ -3460,6 +3580,7 @@ static int rescue_loop(void)
+ 	rescue_led_start();
+ 	rescue_active = true;
+ 	net_ip_warn = 0;
++	e2631_text_guard_scan("boot-ready", 0);
+ 	while (!ctrlc()) {
+ 		/*
+ 		 * The same address must keep reaching the wire.  If something
+diff --git a/include/asm-generic/sections.h b/include/asm-generic/sections.h
+index 48bd4fa8..e7e72721 100644
+--- a/include/asm-generic/sections.h
++++ b/include/asm-generic/sections.h
+@@ -90,6 +90,9 @@ extern char __text_end[];
+ /* This marks the text region which must be relocated */
+ extern char __image_copy_start[], __image_copy_end[];
+ 
++/* e2631 diagnostics: start of .data, i.e. the end of the text/rodata guard */
++extern char __data_start[];
++
+ /* This marks the rcode region used for SPL relocation */
+ extern char _rcode_start[], _rcode_end[];
+ 
+-- 
+2.56.1
+
