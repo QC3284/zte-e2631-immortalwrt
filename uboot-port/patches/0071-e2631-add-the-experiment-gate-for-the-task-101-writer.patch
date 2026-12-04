@@ -1,11 +1,12 @@
-From a877d7c88480ba2c1172b6a77e2d5048d08e2860 Mon Sep 17 00:00:00 2001
+From dade6e6257275027c709d06ed4ba92f7b1250fca Mon Sep 17 00:00:00 2001
 From: e2631 tree fork <e2631@localhost>
 Date: Sat, 5 Dec 2026 03:01:48 +0800
 Subject: [PATCH] e2631: add the experiment gate for the task-101 writer
 
-A single-bit corruption of the relocated image precedes the rescue crash and
-the writer has not been identified yet.  This adds a mask-driven gate that
-the operator programs at the flash stage prompt:
+A single-bit corruption of the relocated image precedes the rescue
+crash and the writer has not been identified yet.  This adds a
+mask-driven gate that the operator programs at the flash stage
+prompt:
 
   mw.l 0x4ff00000 0xE2636000
   mw.l 0x4ff00004 <mask>
@@ -18,31 +19,36 @@ the operator programs at the flash stage prompt:
   bit 5 0x20 scan the text window between the early initcalls
   bit 6 0x40 quiesce the GMAC after the new-conn scan
 
-While a mask is programmed every checkpoint prints SCTLR, TTBR0 and the
-relocation address, and the new "e2631fix" and "e2631poison" commands let
-the operator restore the damaged words and watch the freed slot from the
-prompt, which makes the idle re-damage repeatable.
+The gate word sits inside the malloc pool, so the mask is latched on
+the first read; the boot arm runs before initr_malloc() clears the
+pool, and the later checkpoints keep using the latched value.
+
+While a mask is programmed every checkpoint prints SCTLR, TTBR0 and
+the relocation address, and the new "e2631fix" and "e2631poison"
+commands let the operator restore the damaged words and watch the
+freed slot from the prompt, which makes the idle re-damage
+repeatable.
 
 The patch also corrects the device tree clip of the write trap: the
 __dtb_dt_begin reference already carries R_ARM_RELATIVE, so adding
-gd->reloc_off doubled the offset and the boot arm refused with "embedded
-device tree 5806dde0 is outside the image".
+gd->reloc_off doubled the offset and the boot arm refused with
+"embedded device tree 5806dde0 is outside the image".
 
 Signed-off-by: e2631 tree fork <e2631@localhost>
 ---
- board/zte/zxhn-e2631/e2631diag.c   | 299 ++++++++++++++++++++++++++++-
+ board/zte/zxhn-e2631/e2631diag.c   | 309 ++++++++++++++++++++++++++++-
  board/zte/zxhn-e2631/e2631diag.h   |   1 +
  board/zte/zxhn-e2631/e2631rescue.c |  57 ++++++
  common/board_f.c                   |  14 ++
  common/board_r.c                   |  34 +++-
- include/e2631_diag.h               |  47 +++++
- 6 files changed, 446 insertions(+), 6 deletions(-)
+ include/e2631_diag.h               |  50 +++++
+ 6 files changed, 459 insertions(+), 6 deletions(-)
 
 diff --git a/board/zte/zxhn-e2631/e2631diag.c b/board/zte/zxhn-e2631/e2631diag.c
-index 6d63fc26..7548f2ff 100644
+index 6d63fc26..0f16fb8c 100644
 --- a/board/zte/zxhn-e2631/e2631diag.c
 +++ b/board/zte/zxhn-e2631/e2631diag.c
-@@ -30,20 +30,237 @@
+@@ -30,20 +30,247 @@
  #include <command.h>
  #include <env.h>
  #include <linux/compiler_attributes.h>
@@ -75,11 +81,15 @@ index 6d63fc26..7548f2ff 100644
 + *   mw.l 0x4ff00004 <mask>
 + *
 + * DRAM survives the relocation, so the pre-relocation code in board_init_f
-+ * sees the same mask as board_init_r.  Both words are read on every call
-+ * instead of being cached, so the poison command and the checkpoint
-+ * printer work at the prompt too.
++ * sees the same mask as board_init_r.  The address lies inside the malloc
++ * pool, which initr_malloc() clears, so the mask is latched on the first
++ * read - the boot arm runs before the clear - and every later caller uses
++ * the latched value.
 + */
 +#define E2631_GMAC_BASE		0x92000000u
++
++static u32 e2631_gate_cached;
++static bool e2631_gate_valid;
 +
 +static u32 e2631_gate_read(u32 idx)
 +{
@@ -89,10 +99,16 @@ index 6d63fc26..7548f2ff 100644
 +
 +u32 e2631_diag_gate_mask(void)
 +{
++	if (e2631_gate_valid)
++		return e2631_gate_cached;
++
 +	if (e2631_gate_read(0) != E2631_GATE_MAGIC)
 +		return 0;
 +
-+	return e2631_gate_read(1);
++	e2631_gate_cached = e2631_gate_read(1);
++	e2631_gate_valid = true;
++
++	return e2631_gate_cached;
 +}
 +
 +int e2631_diag_gate_enabled(u32 bit)
@@ -280,7 +296,7 @@ index 6d63fc26..7548f2ff 100644
  /* ------------------------------------------------------------------ */
  /* boot-phase recorder                                                */
  /* ------------------------------------------------------------------ */
-@@ -90,6 +307,22 @@ void e2631_diag_phase(const char *tag)
+@@ -90,6 +317,22 @@ void e2631_diag_phase(const char *tag)
  	if (tag)
  		snprintf(cp->tag, sizeof(cp->tag), "%s", tag);
  	e2631_diag_snapshot(cp);
@@ -303,7 +319,7 @@ index 6d63fc26..7548f2ff 100644
  }
  
  void e2631_diag_phases_dump(void)
-@@ -231,6 +464,62 @@ U_BOOT_CMD(e2631phase, 2, 1, do_e2631phase,
+@@ -231,6 +474,62 @@ U_BOOT_CMD(e2631phase, 2, 1, do_e2631phase,
  	   "record a boot-phase checkpoint and dump the table",
  	   " [tag] - store the text damage count, then print every checkpoint\n");
  
@@ -366,7 +382,7 @@ index 6d63fc26..7548f2ff 100644
  /* ------------------------------------------------------------------ */
  /* MMU write trap                                                     */
  /* ------------------------------------------------------------------ */
-@@ -573,14 +862,14 @@ static int e2631_trap_arm_common(const char *why)
+@@ -573,14 +872,14 @@ static int e2631_trap_arm_common(const char *why)
  	 * The first page carries the exception vectors and IRQ_STACK_START_IN,
  	 * which relocate_vectors() and interrupt_init() patch legitimately, so
  	 * it stays writable.  bootm patches the control device tree, so the
@@ -593,10 +609,10 @@ index 6e3b54ce..f392f573 100644
  	 * Arm the read-only image trap immediately: the first initcall is
  	 * where the recorder first saw the damage, and this publishes
 diff --git a/include/e2631_diag.h b/include/e2631_diag.h
-index fe823c7e..92d46d84 100644
+index fe823c7e..b81c9758 100644
 --- a/include/e2631_diag.h
 +++ b/include/e2631_diag.h
-@@ -11,6 +11,25 @@
+@@ -11,6 +11,28 @@
  
  struct pt_regs;
  
@@ -604,9 +620,12 @@ index fe823c7e..92d46d84 100644
 + * Experiment gate (task-101): the operator writes two words at
 + * E2631_GATE_ADDR from the flash stage prompt before "go", the magic and a
 + * mask.  DRAM keeps both across the relocation, so board_init_f and
-+ * board_init_r see the same gate; every bit turns one instrument on.  With
-+ * no magic written the mask reads as zero and the image behaves exactly
-+ * like the previous build.
++ * board_init_r see the same gate; every bit turns one instrument on.  The
++ * address lies inside the malloc pool, which initr_malloc() clears, so the
++ * mask is latched on its first read (at the boot arm) and stays valid for
++ * the rest of the boot; write both words at the flash prompt and reboot to
++ * change it.  With no magic written the mask reads as zero and the image
++ * behaves exactly like the previous build.
 + */
 +#define E2631_GATE_ADDR			0x4ff00000u
 +#define E2631_GATE_MAGIC		0xe2636000u
@@ -622,7 +641,7 @@ index fe823c7e..92d46d84 100644
  #if defined(CONFIG_TARGET_ZXHN_E2631)
  
  void e2631_diag_phase(const char *tag);
-@@ -22,6 +41,20 @@ void e2631_diag_phases_dump(void);
+@@ -22,6 +44,20 @@ void e2631_diag_phases_dump(void);
  int e2631_diag_data_abort(struct pt_regs *regs);
  void e2631_diag_resume(struct pt_regs *regs);
  int e2631_diag_trap_boot_arm(void);
@@ -643,7 +662,7 @@ index fe823c7e..92d46d84 100644
  
  #else
  
-@@ -34,6 +67,20 @@ static inline void e2631_diag_phases_dump(void) { }
+@@ -34,6 +70,20 @@ static inline void e2631_diag_phases_dump(void) { }
  static inline int e2631_diag_data_abort(struct pt_regs *regs) { return 0; }
  static inline void e2631_diag_resume(struct pt_regs *regs) { }
  static inline int e2631_diag_trap_boot_arm(void) { return 0; }

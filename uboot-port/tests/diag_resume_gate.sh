@@ -180,6 +180,8 @@ done
 [ "$n" -eq 7 ] && pass || fail "the gate does not define all seven bits"
 have "$DIAG" 'e2631diag: gate: magic %08x mask %08x' && pass || \
 	fail "the gate banner does not print the magic and the mask"
+have "$DIAG" 'if (e2631_gate_valid)' && pass || \
+	fail "the gate mask is not latched against the malloc pool clear"
 block "$DIAG" 'void e2631_diag_gate_eth_quiesce' '^}' > "$tmp/quiesce"
 grep -q 'ZX_DMA_CTRL_EN' "$tmp/quiesce" && pass || \
 	fail "the quiesce path leaves the DMA engine enabled"
