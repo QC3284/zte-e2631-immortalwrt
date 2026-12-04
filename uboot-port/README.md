@@ -207,8 +207,10 @@ git fetch -q --depth 1 origin c1958b5f6cce03956d309ce422b5d9f819955d4a
 git -c advice.detachedHead=false checkout -q FETCH_HEAD
 git -c user.name=ci -c user.email=ci@localhost am ../uboot-port/patches/*.patch
 
-test "$(git rev-parse HEAD^{tree})" = 0b48c04ad18e8df251a1ec93a2614b3a6337e06b
+test "$(git rev-parse HEAD^{tree})" = c910cd5c3fca4e6e9408b15de1fb76b9688ab4a0
 ```
+
+本节校验值对应 66 个 patch 的发布系列（`iwrt-adaptation`）；task-101 诊断分支（`diag-*`）会追加 patch，`HEAD^{tree}` 随之不同，以该分支 README 的 pin 表为准。
 
 ## 2. 新增/修改的文件
 
