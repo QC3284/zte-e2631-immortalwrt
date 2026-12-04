@@ -337,6 +337,14 @@ jobs:
           sh "$GITHUB_WORKSPACE/uboot-port/tests/task100_contract_test.sh" "$UBOOT_DIR" \
             | tee "$RUNNER_TEMP/task100-contract.out"
           grep -q 'task-100 contract fixture: PASS' "$RUNNER_TEMP/task100-contract.out"
+      - name: Run the diag resume gate
+        # task-101: the diag-0068 device session hung after the MMU switch
+        # because the fault resume restored the frame one slot low.
+        run: |
+          set -euo pipefail
+          sh "$GITHUB_WORKSPACE/uboot-port/tests/diag_resume_gate.sh" "$UBOOT_DIR" \
+            | tee "$RUNNER_TEMP/diag-resume-gate.out"
+          grep -Eq 'diag resume gate: (PASS|SKIP)' "$RUNNER_TEMP/diag-resume-gate.out"
       - name: Embed the failsafe rescue page
         # E4 v1 (task-73): the rescue page is a single self-contained HTML file
         # (no CDN, no i18n). The embed step runs after "git am" and before
