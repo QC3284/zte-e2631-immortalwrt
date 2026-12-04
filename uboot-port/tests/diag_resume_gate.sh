@@ -1,0 +1,155 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0+
+#
+# task-101 diag resume gate.
+#
+# The diag-0068 device session hung right after the MMU trap switched on:
+# the resume path restored the whole register frame one slot low (r1..r11
+# from word 0), so the code returning from the self-test fault ran with the
+# wrong registers and the board never answered again.  The diag build only
+# ships behind this gate:
+#   1. the faulting store lives in its own function with its own stack frame
+#      (push {r4, lr} ... pop {r4, pc}), so the landing pad needs no
+#      register restoration at all;
+#   2. the resume restores only sp, cpsr and pc, read from the exception
+#      frame's S_SP/S_PSR/S_PC slots - never the register file;
+#   3. the boot arm runs before the first initcall, publishes
+#      IRQ_STACK_START_IN while the image is still writable, and refuses
+#      when it cannot know the IRQ stack or when the D-cache is on;
+#   4. the first page (vectors, IRQ_STACK_START_IN) and the control device
+#      tree stay writable.
+#
+# The gate is source-anchored on purpose: the asm strings cannot be linked
+# host-side, and a disassembly check needs a full cross build.  The workflow
+# runs it on the patched tree right before the build.
+#
+# Usage: diag_resume_gate.sh <u-boot tree>
+
+set -eu
+
+U=${1:?usage: diag_resume_gate.sh <u-boot tree>}
+here=$(cd "$(dirname "$0")" && pwd)
+WF="$here/../../.github/workflows/uboot-build.yml"
+
+DIAG="$U/board/zte/zxhn-e2631/e2631diag.c"
+VEC="$U/arch/arm/lib/vectors.S"
+BRD_R="$U/common/board_r.c"
+
+# The diag patches are not part of the normal rescue series.
+if [ ! -f "$DIAG" ]; then
+	printf 'diag resume gate: SKIP (no e2631diag.c in the tree)\n'
+	exit 0
+fi
+
+checks=0
+fails=0
+pass() { checks=$((checks + 1)); }
+fail() { echo "FAIL: $*"; checks=$((checks + 1)); fails=$((fails + 1)); }
+have() { grep -q -- "$2" "$1"; }
+block() { sed -n "/$2/,/$3/p" "$1"; }
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# 1. the frame slot numbers come from the exception macros, not from the C file
+slot() { sed -n "s/^#define $1[[:space:]]*\([0-9][0-9]*\).*/\1/p" "$VEC" | head -n1; }
+s_sp=$(slot S_SP)
+s_pc=$(slot S_PC)
+s_psr=$(slot S_PSR)
+if [ "$s_sp" = 52 ] && [ "$s_pc" = 60 ] && [ "$s_psr" = 64 ]; then
+	pass
+else
+	fail "vectors.S frame slots changed (S_SP=$s_sp S_PC=$s_pc S_PSR=$s_psr)"
+fi
+
+# 2. the resume block: sp, cpsr and pc only
+block "$DIAG" 'e2631_diag_resume:' '\.size[[:space:]]*e2631_diag_resume' > "$tmp/resume"
+grep -q "ldr[[:space:]]*sp, \[ip, #$s_sp\]" "$tmp/resume" && pass || \
+	fail "the resume does not load sp from the frame's S_SP slot (#$s_sp)"
+grep -q "ldr[[:space:]]*r0, \[ip, #$s_psr\]" "$tmp/resume" && pass || \
+	fail "the resume does not load the saved psr from slot #$s_psr"
+grep -q 'msr[[:space:]]*cpsr_cxsf, r0' "$tmp/resume" && pass || \
+	fail "the resume does not restore cpsr_cxsf from r0"
+grep -q "ldr[[:space:]]*pc, \[ip, #$s_pc\]" "$tmp/resume" && pass || \
+	fail "the resume does not branch through the frame's S_PC slot (#$s_pc)"
+if grep -q 'ldm' "$tmp/resume"; then
+	fail "the resume restores the register file (ldm) - frame layout risk"
+else
+	pass
+fi
+if grep -qE 'ldr[[:space:]]+(r12|lr), \[ip' "$tmp/resume"; then
+	fail "the resume reloads r12/lr from the frame"
+else
+	pass
+fi
+
+# 3. the self-test store has its own frame and a landing pad right after it
+block "$DIAG" 'e2631_trap_probe_store:' '\.size[[:space:]]*e2631_trap_probe_store' > "$tmp/store"
+grep -q 'push[[:space:]]*{r4, lr}' "$tmp/store" && pass || \
+	fail "the self-test store does not push {r4, lr}"
+grep -q 'str[[:space:]]*r1, \[r0\]' "$tmp/store" && pass || \
+	fail "the self-test store does not store through r0/r1"
+grep -q 'pop[[:space:]]*{r4, pc}' "$tmp/store" && pass || \
+	fail "the landing pad does not return with pop {r4, pc}"
+store_line=$(grep -n 'str[[:space:]]*r1, \[r0\]' "$tmp/store" | head -n1 | cut -d: -f1)
+pad_line=$(grep -n 'mov[[:space:]]*r0, #1' "$tmp/store" | head -n1 | cut -d: -f1)
+if [ -n "$store_line" ] && [ -n "$pad_line" ] && [ "$pad_line" -eq $((store_line + 1)) ]; then
+	pass
+else
+	fail "the landing pad is not the instruction right after the faulting store"
+fi
+
+# 4. the abort handler never rewrites the stack pointer
+block "$DIAG" 'int e2631_diag_data_abort' '^}' > "$tmp/handler"
+if grep -q 'ARM_sp' "$tmp/handler"; then
+	fail "the data abort handler still assigns regs->ARM_sp"
+else
+	pass
+fi
+grep -q 'regs->ARM_pc += 4;' "$tmp/handler" && pass || \
+	fail "the handler does not resume after the faulting store"
+
+# 5. the boot arm runs before the first initcall and publishes the IRQ stack
+have "$BRD_R" 'e2631_diag_trap_boot_arm();' && pass || \
+	fail "board_init_r() does not call e2631_diag_trap_boot_arm()"
+start=$(grep -n 'e2631_diag_phase("r-start");' "$BRD_R" | head -n1 | cut -d: -f1)
+arm=$(grep -n 'e2631_diag_trap_boot_arm();' "$BRD_R" | head -n1 | cut -d: -f1)
+if [ -n "$start" ] && [ -n "$arm" ] && [ "$arm" -gt "$start" ]; then
+	pass
+else
+	fail "the boot arm does not follow the r-start checkpoint"
+fi
+block "$DIAG" 'int e2631_diag_trap_boot_arm' '^}' > "$tmp/bootarm"
+grep -q 'IRQ_STACK_START_IN = gd->irq_sp + 8;' "$tmp/bootarm" && pass || \
+	fail "the boot arm does not publish IRQ_STACK_START_IN"
+grep -q 'if (!gd->irq_sp)' "$tmp/bootarm" && pass || \
+	fail "the boot arm does not refuse without an IRQ stack"
+have "$DIAG" '#include <asm/u-boot-arm.h>' && pass || \
+	fail "e2631diag.c does not include asm/u-boot-arm.h for IRQ_STACK_START_IN"
+
+# 6. arming safety: no D-cache, low vectors, first page and DTB writable
+block "$DIAG" 'static int e2631_trap_arm_common' '^}' > "$tmp/arm"
+grep -q 'sctlr & E2631_SCTLR_C' "$tmp/arm" && pass || \
+	fail "the arm path does not refuse a live D-cache"
+grep -q 'refused, D-cache is on' "$tmp/arm" && pass || \
+	fail "the D-cache refusal is not reported"
+grep -q 'E2631_SCTLR_V' "$tmp/arm" && pass || \
+	fail "the arm path does not clear the high-vector bit"
+grep -q 'e2631_trap_ro_start = e2631_trap_image + E2631_PAGE_SIZE;' "$tmp/arm" && pass || \
+	fail "the first page is not excluded from the read-only window"
+grep -q 'gd->fdt_blob' "$tmp/arm" && pass || \
+	fail "the arm path does not keep the control device tree writable"
+have "$DIAG" 'if (pa >= e2631_trap_ro_start && pa < e2631_trap_ro_end)' && pass || \
+	fail "e2631_trap_fill_l2() does not honour both window ends"
+
+# 7. the workflow runs this gate on the patched tree
+have "$WF" 'Run the diag resume gate' && pass || \
+	fail "uboot-build.yml has no diag resume gate step"
+have "$WF" 'uboot-port/tests/diag_resume_gate.sh' && pass || \
+	fail "uboot-build.yml does not call diag_resume_gate.sh"
+have "$WF" 'diag resume gate: (PASS|SKIP)' && pass || \
+	fail "uboot-build.yml does not assert the gate output"
+
+printf 'diag resume gate: %s (%d checks)\n' \
+	"$([ "$fails" -eq 0 ] && echo PASS || echo FAIL)" "$checks"
+[ "$fails" -eq 0 ]

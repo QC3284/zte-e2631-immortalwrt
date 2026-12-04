@@ -197,6 +197,12 @@ A1 在 RAM 里运行不受此限，但同一个二进制后续要进 mtd0，task
 以上 pin 值同 [uboot-port/commits.env](commits.env)（构建可复现行的两项固定写在 workflow 与 commits.env，见 §4 item 15）；CI 必须按"commit → 每个 patch sha256 → 结果 tree"三段校验，
 补丁数量由 `uboot-port/patches/` 目录决定，不写死。
 
+**task-101 诊断分支（临时分支，绝不进 `iwrt-adaptation`）**：`diag-0067`、`diag-0068`、`diag-0069` 在 66 个
+patch 之后各追加一个诊断 patch（0067/0068/0069），只用于定位 t92g 救援上传时的单比特 `.text` 损坏。diag-0069
+的 patch sha256 与结果 tree 记在 [uboot-port/commits.env](commits.env) 末尾（tree
+`e12d103af05bd4b9b89f585f54cfe0560905c5db`，69 个 patch），构建前先用
+`uboot-port/tests/diag_resume_gate.sh` 过 27 项主机门禁。
+
 最省带宽的取基线方式（只取一个 SHA）：
 
 ```sh
@@ -1032,6 +1038,29 @@ verify-docs 据此怀疑主循环卡死；但回看 t92e 的 `--mode exit` 同�
 （`rescue_led_tick()` 在主循环里 1 Hz 闪）区分“主循环卡死”与“只是串口工具没接上”。若蓝灯闪而网络不通，
 进一步按 §4 item 42 的主机侧计数定位。
 
+### task-101 文本损坏写者定位（诊断分支 diag-0067/0068/0069；零写入）
+
+t92g 救援上传会话里 `u-boot.bin` 的 `.text` 出现单比特翻转（4 个词各差一位），普通 t92g 引导计数干净。0067 记录
+DFAR/DFSR 并对比重定位镜像与加载副本；0068 增加启动阶段记录器与 MMU 只读写陷阱。0068 的真机会话在按需
+`e2631trap arm` 时挂死：陷阱打印只读窗口后串口再无输出。根因是复位路径 `e2631_diag_resume()` 的
+`ldm ip, {r1-r11}` 把异常帧整体错位一个字（r1..r11 取到的是保存的 r0..r10），自检故障返回后寄存器全错。
+0069 改为 landing pad：故障写入单独成函数并在栈上保存返回地址/`r4`，复位路径只从帧的 `S_SP`/`S_PSR`/`S_PC`
+恢复 sp/cpsr/pc；并在 `board_init_r()` 开头、第一个 initcall 之前默认 arm（记录器在 `dm` 检查点首次看到损坏，
+写者更早），boot arm 自己发布 `IRQ_STACK_START_IN`（`interrupt_init()` 尚未运行，复位值 `0x0badc0de` 指向 DRAM
+之外）、要求 `gd->irq_sp` 有效、D-cache 打开时拒绝 arm；打开 MMU 前后各打印一行，清 `SCTLR.V`、失效 I-cache，
+自检失败则回滚为可写映射。
+
+只读窗口两端按页向内对齐：首 4 KiB（异常向量 + `IRQ_STACK_START_IN`，`relocate_vectors()`/`interrupt_init()`
+合法改写）与控制 DTB 保持可写。t92g 构建里 DTB 位于 `image+0x59a90`，所以窗口止于 `image+0x59000`，
+**最后一个 text 页 `image+0x59000..image+0x5a000` 明确不监视**。已知盲区：DMA 写入绕过 MMU；链接地址别名
+`0x47f0xxxx`（未重定位副本）仍可写；MMU 在 initcall 期间一直开着，本身是小风险。
+
+主机门禁 `uboot-port/tests/diag_resume_gate.sh`（27 项）在构建前检查：`S_SP`/`S_PC`/`S_PSR` 由
+`arch/arm/lib/vectors.S` 解析且复位只取这三格、无 `ldm` 整帧恢复、故障 store 的栈帧/pad 顺序、处理器不写
+`regs->ARM_sp`、`board_init_r()` 在 `r-start` 后调用 boot arm、boot arm 发布 `IRQ_STACK_START_IN` 并检查
+`gd->irq_sp`、arm 在 `SCTLR.C` 打开时拒绝、首 4 KiB 与控制 DTB 不设只读；没有 `e2631diag.c` 的普通系列打印
+SKIP 并以 0 退出。
+
 ### 恢复键进救援（0035，task-82；零写入）
 
 操作：断电 → 按住 reset 键或 mesh 键不放 → 上电 → 保持约 6 s（secondboot 到 `board_late_init()` 约 3–4 s，
@@ -1633,3 +1662,14 @@ bit4 = mesh，低电平=按下），只采用进入函数时已经按下的键�
   `e2631-uboot-46174142892`（id 15274973150，13 文件 `sha256sum -c` 全过）。
   首次 run `46173316366` 因 PHY 门禁 awk 锚点（`^int` vs `static int`）失败，修复 `22fedb7` 后重跑；无 Release/tag、无设备动作。
   证据 [evidence/uboot-coldrescue-net-t92f-20261128.md](../evidence/uboot-coldrescue-net-t92f-20261128.md) §8。
+
+- 2026-12-04（task-101，诊断分支 diag-0069）：diag-0068 真机会话在按需 arm 时挂死（陷阱打印只读窗口后串口无
+  输出、ping 不通），根因是 `e2631_diag_resume()` 的 `ldm ip, {r1-r11}` 使异常帧整体错位一个字；0069 改
+  landing pad（故障 store 自带栈帧，复位只恢复 sp/psr/pc），并在 `board_init_r()` 开头、第一个 initcall 之前
+  默认 arm；boot arm 自己发布 `IRQ_STACK_START_IN`、要求 `gd->irq_sp` 有效、D-cache 打开时拒绝。只读窗口两端
+  按页向内对齐：首 4 KiB（向量表 + `IRQ_STACK_START_IN`）与控制 DTB 可写；DTB 在 `image+0x59a90`，窗口止于
+  `image+0x59000`，最后一个 text 页 `image+0x59000..image+0x5a000` 明确不监视（DMA 与链接地址别名是已知盲区）。
+  主机门禁 `uboot-port/tests/diag_resume_gate.sh` 27 项；新 pin：patch 0069 sha256
+  `4cee21d143c16c006691236ed1f51765e8610bd2b0a02133121995e1e8a66118`，69 patches / tree
+  `e12d103af05bd4b9b89f585f54cfe0560905c5db`；checkpatch 0069 0E/0W（2 个 CHECK）。诊断分支仍不写 flash、
+  不作发布构建。

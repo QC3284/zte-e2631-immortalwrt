@@ -1,0 +1,467 @@
+From 22efaf8a7f95a26711b10bcbc0885fc087c586f1 Mon Sep 17 00:00:00 2001
+From: e2631 tree fork <e2631@localhost>
+Date: Fri, 4 Dec 2026 21:51:59 +0800
+Subject: [PATCH] e2631: arm the text write trap at boot (task-101)
+
+The diag-0068 device session hung as soon as the on-demand trap
+switched the MMU on.  e2631_diag_resume() restored the whole register
+frame one slot low: "ldm ip, {r1-r11}" loads the saved r0..r10, so the
+resumed code ran with shifted registers and the board stopped
+answering.
+
+Replace the frame restore with a landing pad: the self-test store
+moves into its own asm function that keeps the return address and r4
+on the stack, and the resume restores only sp, cpsr and pc from the
+frame's S_SP, S_PSR and S_PC slots.  Nothing else of the interrupted
+context is needed at the landing pad.
+
+Arm the trap at the top of board_init_r(), right after the r-start
+checkpoint and before the first initcall: the boot-phase recorder
+first saw the damage at the dm checkpoint, so the writer runs early.
+The boot arm publishes IRQ_STACK_START_IN itself (interrupt_init has
+not run yet and its reset value 0x0badc0de points outside DRAM),
+refuses to arm without gd->irq_sp, and the common arm refuses while
+the D-cache is on.  It prints before and after the MMU switch, clears
+SCTLR.V, invalidates the I-cache and rolls back to a writable mapping
+when the self-test fails.
+
+The read-only window is page-aligned inwards at both ends.  The first
+page carries the vectors and IRQ_STACK_START_IN, which
+relocate_vectors() and interrupt_init() patch, and the control device
+tree is excluded as well: it sits at image+0x59a90 in the t92g build,
+so the window ends at image+0x59000 and the last text page
+(image+0x59000..image+0x5a000) is intentionally unwatched.  DMA
+writes bypass the MMU and the link-address alias stays writable; both
+are documented holes.
+
+Signed-off-by: e2631 tree fork <e2631@localhost>
+---
+ board/zte/zxhn-e2631/e2631diag.c | 204 ++++++++++++++++++++++---------
+ board/zte/zxhn-e2631/e2631diag.h |   6 +
+ common/board_r.c                 |   7 ++
+ include/e2631_diag.h             |   2 +
+ 4 files changed, 158 insertions(+), 61 deletions(-)
+
+diff --git a/board/zte/zxhn-e2631/e2631diag.c b/board/zte/zxhn-e2631/e2631diag.c
+index a18b1a21..7b74ab1c 100644
+--- a/board/zte/zxhn-e2631/e2631diag.c
++++ b/board/zte/zxhn-e2631/e2631diag.c
+@@ -18,11 +18,13 @@
+  *    names the writer.  The trap verifies itself by writing a probe word
+  *    in the read-only window and resuming after the fault.
+  *
+- * Both are opt-in.  The recorder prints only from the rescue (or from
+- * e2631tcheck/e2631phase at the prompt); the trap needs e2631_trap=1 in the
+- * environment, or an explicit "e2631trap arm".  The trap is meant for
+- * rescue runs only: a normal boot may legitimately patch the embedded
+- * device tree, which sits in the same read-only window.
++ * The recorder prints only from the rescue (or from e2631tcheck/e2631phase
++ * at the prompt).  The trap arms itself at the top of board_init_r(), after
++ * the relocation and before the first initcall, because that is where the
++ * recorder first sees damage; "e2631trap off" disables it and "e2631trap
++ * arm" or e2631_trap=1 re-arms it later.  The first page (vectors and
++ * IRQ_STACK_START_IN, which the boot patches) and the control device tree
++ * stay writable.  DMA writes bypass the MMU and are not trapped.
+  */
+ 
+ #include <command.h>
+@@ -36,6 +38,7 @@
+ #include <asm/global_data.h>
+ #include <asm/ptrace.h>
+ #include <asm/system.h>
++#include <asm/u-boot-arm.h>
+ #include <e2631_diag.h>
+ #include "e2631diag.h"
+ 
+@@ -267,6 +270,7 @@ U_BOOT_CMD(e2631phase, 2, 1, do_e2631phase,
+ #define E2631_SCTLR_A		(1u << 1)
+ #define E2631_SCTLR_C		(1u << 2)
+ #define E2631_SCTLR_I		(1u << 12)
++#define E2631_SCTLR_V		(1u << 13)
+ 
+ #define E2631_TRAP_PROBE_VALUE	0x5a5a5a5au
+ 
+@@ -283,21 +287,20 @@ static bool e2631_trap_armed;
+ static int e2631_trap_result;
+ static u32 e2631_trap_ap = E2631_PAGE_AP_RO_PRIV;
+ static u32 e2631_trap_image;
++static u32 e2631_trap_ro_start;
+ static u32 e2631_trap_ro_end;
+ 
+ /*
+- * Self-test hand-off words.  The data abort handler runs outside the C
+- * abstract machine, so the self-test state and the SVC stack pointer it
+- * hands to the resumer are exchanged through the two accessors below.
+- * Their memory clobber keeps the compiler from caching the words or from
+- * moving the probe store across the flag update; a volatile qualifier
+- * would say the same thing but checkpatch rejects it.
++ * Self-test hand-off word.  The data abort handler runs outside the C
++ * abstract machine, so the self-test state is exchanged through the two
++ * accessors below.  Their memory clobber keeps the compiler from caching
++ * the word or from moving the probe store across the flag update; a
++ * volatile qualifier would say the same thing but checkpatch rejects it.
+  */
+ #define E2631_TRAP_STATE_ACTIVE		(1u << 0)
+ #define E2631_TRAP_STATE_FAULTED	(1u << 1)
+ 
+ static u32 e2631_trap_state;
+-static u32 e2631_trap_selftest_sp;
+ 
+ static u32 e2631_trap_load32(const u32 *p)
+ {
+@@ -315,18 +318,35 @@ static void e2631_trap_store32(u32 *p, u32 v)
+ 
+ /*
+  * Self-test target: one word inside the text window.  A store to it has to
+- * raise a permission fault once the trap is armed; the data abort hook
+- * resumes after that store.
++ * raise a permission fault once the trap is armed.
+  */
+ static const u32 e2631_trap_probe
+ 	__section(".text.e2631diag_probe") __used = E2631_TRAP_PROBE_VALUE;
+ 
+ /*
+- * Resume a frame built by bad_save_user_regs(): the self-test overwrites
+- * the frame's stack slot with the real SVC stack pointer (the exception
+- * prologue runs on the IRQ stack and does not keep it), so restoring the
+- * frame and branching to the saved pc continues right after the probe
+- * store.  Only reachable from the self-test.
++ * The self-test store.  The return address and r4 stay on the stack, so
++ * the resume below only has to restore sp and pc: the landing pad (the
++ * instruction after the store) pops r4 and returns by itself.
++ */
++__asm__(
++".pushsection .text.e2631diag_probestore, \"ax\"\n"
++".global e2631_trap_probe_store\n"
++".type e2631_trap_probe_store, %function\n"
++".align 2\n"
++"e2631_trap_probe_store:\n"
++"	push	{r4, lr}\n"
++"	str	r1, [r0]\n"
++"	mov	r0, #1\n"
++"	pop	{r4, pc}\n"
++".size e2631_trap_probe_store, . - e2631_trap_probe_store\n"
++".popsection\n");
++
++/*
++ * Resume the frame bad_save_user_regs() built for the self-test fault: its
++ * S_SP slot holds the faulting sp and S_PC the instruction after the store,
++ * and r0-r12/lr are dead at the landing pad, so sp, cpsr and pc are all that
++ * has to be restored.  Restoring the whole register file here (r1-r11 from
++ * word 0, one slot low) once hung the board.
+  */
+ __asm__(
+ ".pushsection .text.e2631diag_resume, \"ax\"\n"
+@@ -336,26 +356,13 @@ __asm__(
+ "e2631_diag_resume:\n"
+ "	mov	ip, r0\n"
+ "	ldr	sp, [ip, #52]\n"
+-"	ldr	lr, [ip, #60]\n"
+ "	ldr	r0, [ip, #64]\n"
+ "	msr	cpsr_cxsf, r0\n"
+-"	ldr	r0, [ip]\n"
+-"	ldm	ip, {r1-r11}\n"
+-"	ldr	r12, [ip, #48]\n"
+ "	isb\n"
+-"	mov	pc, lr\n"
++"	ldr	pc, [ip, #60]\n"
+ ".size e2631_diag_resume, . - e2631_diag_resume\n"
+ ".popsection\n");
+ 
+-static u32 e2631_trap_read_sp(void)
+-{
+-	u32 sp;
+-
+-	__asm__ volatile("mov %0, sp" : "=r"(sp));
+-
+-	return sp;
+-}
+-
+ static u32 e2631_trap_dfsr(void)
+ {
+ 	u32 val;
+@@ -401,9 +408,10 @@ static u32 e2631_trap_page_entry(u32 pa, u32 ap)
+ 
+ /*
+  * Fill the level 2 table of the section that holds the image: the guard
+- * window page-aligned downwards is read-only (.data starts before the end
+- * of the last partial page, so that page has to stay writable), the rest
+- * of the section is normal writable memory.
++ * window is page-aligned inwards at both ends (.data starts before the end
++ * of the last partial page, and the first page carries the vectors and
++ * IRQ_STACK_START_IN, which the boot patches), the rest of the section is
++ * normal writable memory.
+  */
+ static void e2631_trap_fill_l2(void)
+ {
+@@ -413,7 +421,7 @@ static void e2631_trap_fill_l2(void)
+ 
+ 	for (i = 0; i < E2631_PAGE_ENTRIES; i++) {
+ 		pa = section + (u32)i * E2631_PAGE_SIZE;
+-		if (pa < e2631_trap_ro_end)
++		if (pa >= e2631_trap_ro_start && pa < e2631_trap_ro_end)
+ 			e2631_trap_l2[i] = e2631_trap_page_entry(pa,
+ 								 e2631_trap_ap);
+ 		else
+@@ -471,15 +479,13 @@ static int e2631_trap_try_write(void)
+ {
+ 	u32 state;
+ 
+-	e2631_trap_selftest_sp = e2631_trap_read_sp();
+ 	e2631_trap_store32(&e2631_trap_state, E2631_TRAP_STATE_ACTIVE);
+ 	/*
+-	 * The accessor's memory clobber puts the state store and the stack
+-	 * pointer in memory before the probe store faults; the second one
+-	 * reloads the state after the handler has updated it.
++	 * The accessor's memory clobber publishes the state word before the
++	 * probe store faults; the reload below sees the handler's update.
+ 	 */
+-	e2631_trap_store32((u32 *)(uintptr_t)&e2631_trap_probe,
+-			   E2631_TRAP_PROBE_VALUE);
++	e2631_trap_probe_store((u32)(uintptr_t)&e2631_trap_probe,
++			       E2631_TRAP_PROBE_VALUE);
+ 	state = e2631_trap_load32(&e2631_trap_state);
+ 	e2631_trap_store32(&e2631_trap_state,
+ 			   state & E2631_TRAP_STATE_FAULTED);
+@@ -491,10 +497,10 @@ static int e2631_trap_selftest_run(void)
+ {
+ 	u32 probe = (u32)(uintptr_t)&e2631_trap_probe;
+ 
+-	printf("e2631diag: trap: read-only window %08x..%08x, probe %08x\n",
+-	       e2631_trap_image, e2631_trap_ro_end, probe);
++	printf("e2631diag: trap: probing the window %08x..%08x (%08x)\n",
++	       e2631_trap_ro_start, e2631_trap_ro_end, probe);
+ 
+-	if (probe < e2631_trap_image || probe >= e2631_trap_ro_end) {
++	if (probe < e2631_trap_ro_start || probe >= e2631_trap_ro_end) {
+ 		printf("e2631diag: trap: probe word is outside the window\n");
+ 		e2631_trap_result = -1;
+ 		return -1;
+@@ -523,18 +529,39 @@ static int e2631_trap_selftest_run(void)
+ 	return -1;
+ }
+ 
+-int e2631_diag_trap_arm(void)
++static void e2631_trap_invalidate_icache(void)
+ {
+-	u32 window, sctlr;
++	__asm__ volatile("mcr p15, 0, %0, c7, c5, 0" : : "r"(0) : "memory");
++	dsb();
++	isb();
++}
++
++static int e2631_trap_arm_common(const char *why)
++{
++	u32 window, end, sctlr;
+ 
+-	if (e2631_trap_armed)
++	if (e2631_trap_armed) {
++		printf("e2631diag: trap: already armed\n");
+ 		return 0;
++	}
+ 
+ 	if (!gd->relocaddr || !gd->reloc_off) {
+ 		printf("e2631diag: trap: no relocation information\n");
+ 		return -1;
+ 	}
+ 
++	if (!gd->irq_sp) {
++		printf("e2631diag: trap: no IRQ stack pointer\n");
++		return -1;
++	}
++
++	sctlr = get_cr();
++	if (sctlr & E2631_SCTLR_C) {
++		printf("e2631diag: trap: refused, D-cache is on (SCTLR %08x)\n",
++		       sctlr);
++		return -1;
++	}
++
+ 	e2631_trap_image = (u32)gd->relocaddr;
+ 	window = e2631_text_guard_window();
+ 	if (!window) {
+@@ -542,7 +569,26 @@ int e2631_diag_trap_arm(void)
+ 		return -1;
+ 	}
+ 
+-	e2631_trap_ro_end = e2631_trap_image + (window & ~(E2631_PAGE_SIZE - 1));
++	/*
++	 * The first page carries the exception vectors and IRQ_STACK_START_IN,
++	 * which relocate_vectors() and interrupt_init() patch legitimately, so
++	 * it stays writable.  bootm patches the control device tree, so the
++	 * read-only window stops below it as well: in the t92g build the DTB
++	 * sits at image+0x59a90, the window ends at image+0x59000 and the last
++	 * text page (image+0x59000..image+0x5a000) is intentionally unwatched.
++	 */
++	end = window;
++	if (gd->fdt_blob && (u32)(uintptr_t)gd->fdt_blob > e2631_trap_image &&
++	    (u32)(uintptr_t)gd->fdt_blob < e2631_trap_image + window)
++		end = (u32)(uintptr_t)gd->fdt_blob - e2631_trap_image;
++
++	e2631_trap_ro_start = e2631_trap_image + E2631_PAGE_SIZE;
++	e2631_trap_ro_end = e2631_trap_image + (end & ~(E2631_PAGE_SIZE - 1));
++	if (e2631_trap_ro_start >= e2631_trap_ro_end) {
++		printf("e2631diag: trap: nothing to protect\n");
++		return -1;
++	}
++
+ 	if ((e2631_trap_image / E2631_SECTION_SIZE) !=
+ 	    ((e2631_trap_ro_end - 1) / E2631_SECTION_SIZE)) {
+ 		printf("e2631diag: trap: window crosses a 1 MiB section\n");
+@@ -555,6 +601,11 @@ int e2631_diag_trap_arm(void)
+ 	e2631_trap_build_l1();
+ 	e2631_trap_fill_l2();
+ 
++	printf("e2631diag: trap: %s arm, image %08x, read-only %08x..%08x\n",
++	       why, e2631_trap_image, e2631_trap_ro_start, e2631_trap_ro_end);
++	printf("e2631diag: trap: probe %08x, SCTLR %08x\n",
++	       (u32)(uintptr_t)&e2631_trap_probe, sctlr);
++
+ 	e2631_trap_write_ttbcr(0);
+ 	e2631_trap_write_dacr(0x55555555u);
+ 	e2631_trap_write_ttbr0((u32)(uintptr_t)e2631_trap_l1);
+@@ -563,18 +614,50 @@ int e2631_diag_trap_arm(void)
+ 	dsb();
+ 	isb();
+ 
+-	/* MMU on, caches off, no alignment check; identity mapping throughout */
+-	sctlr = get_cr();
+-	sctlr &= ~(E2631_SCTLR_A | E2631_SCTLR_C | E2631_SCTLR_I);
++	/* MMU on, caches off, low vectors, no alignment check */
++	sctlr &= ~(E2631_SCTLR_A | E2631_SCTLR_C | E2631_SCTLR_I |
++		   E2631_SCTLR_V);
+ 	sctlr |= E2631_SCTLR_M;
+ 	set_cr(sctlr);
+ 	dsb();
+ 	isb();
++	e2631_trap_invalidate_icache();
++
++	printf("e2631diag: trap: MMU on, SCTLR %08x\n", get_cr());
+ 
+ 	e2631_trap_armed = true;
+-	e2631_trap_selftest_run();
++	if (e2631_trap_selftest_run() < 0) {
++		printf("e2631diag: trap: %s arm rolled back\n", why);
++		return -1;
++	}
++
++	printf("e2631diag: trap: %s arm active\n", why);
++
++	return 0;
++}
++
++int e2631_diag_trap_arm(void)
++{
++	return e2631_trap_arm_common("manual");
++}
++
++int e2631_diag_trap_boot_arm(void)
++{
++	/*
++	 * Called from board_init_r() before the first initcall, so
++	 * interrupt_init() has not published IRQ_STACK_START_IN yet and the
++	 * exception prologue would store the abort frame to its reset value
++	 * 0x0badc0de.  Publish the IRQ stack pointer here, while the image is
++	 * still writable.
++	 */
++	if (!gd->irq_sp) {
++		printf("e2631diag: trap: boot arm skipped, no IRQ stack\n");
++		return -1;
++	}
++
++	IRQ_STACK_START_IN = gd->irq_sp + 8;
+ 
+-	return e2631_trap_result < 0 ? -1 : 0;
++	return e2631_trap_arm_common("boot");
+ }
+ 
+ void e2631_diag_trap_off(void)
+@@ -592,12 +675,12 @@ void e2631_diag_trap_off(void)
+ void e2631_diag_trap_status(void)
+ {
+ 	if (!e2631_trap_armed) {
+-		printf("e2631diag: trap: not armed (e2631_trap=1 or e2631trap arm)\n");
++		printf("e2631diag: trap: not armed (boot arm refused or rolled back)\n");
+ 		return;
+ 	}
+ 
+ 	printf("e2631diag: trap: armed, image %08x, read-only window %08x..%08x\n",
+-	       e2631_trap_image, e2631_trap_image, e2631_trap_ro_end);
++	       e2631_trap_image, e2631_trap_ro_start, e2631_trap_ro_end);
+ 	printf("e2631diag: trap: self-test %s\n",
+ 	       e2631_trap_result == 1 ? "passed (AP=5)" :
+ 	       e2631_trap_result == 2 ? "passed (AP=6)" :
+@@ -645,7 +728,6 @@ int e2631_diag_data_abort(struct pt_regs *regs)
+ 	if ((state & E2631_TRAP_STATE_ACTIVE) &&
+ 	    far == (u32)(uintptr_t)&e2631_trap_probe) {
+ 		regs->ARM_pc += 4;
+-		regs->ARM_sp = e2631_trap_load32(&e2631_trap_selftest_sp);
+ 		e2631_trap_store32(&e2631_trap_state,
+ 				   state | E2631_TRAP_STATE_FAULTED);
+ 		return 1;
+@@ -693,6 +775,6 @@ U_BOOT_CMD(e2631trap, 2, 1, do_e2631trap,
+ 	   "        - print the trap state\n"
+ 	   "e2631trap arm - identity map the image read-only and self-test\n"
+ 	   "e2631trap off - map it writable again, keep the identity MMU\n"
+-	   "        - the first store into the window prints pc/lr/FAR/DFSR\n"
+-	   "          and resets; rescue runs only (a normal boot may patch\n"
+-	   "          the embedded device tree, which is in the window)\n");
++	   "        - armed from board_init_r() unless it refused or rolled\n"
++	   "          back; the first store into the window prints pc/lr/\n"
++	   "          FAR/DFSR and resets; DMA writes bypass the MMU\n");
+diff --git a/board/zte/zxhn-e2631/e2631diag.h b/board/zte/zxhn-e2631/e2631diag.h
+index 97fe3e69..a8c6a4ac 100644
+--- a/board/zte/zxhn-e2631/e2631diag.h
++++ b/board/zte/zxhn-e2631/e2631diag.h
+@@ -28,4 +28,10 @@ int e2631_diag_trap_arm(void);
+ void e2631_diag_trap_off(void);
+ void e2631_diag_trap_status(void);
+ 
++/*
++ * Self-test store: the faulting instruction plus its landing pad, so the
++ * abort handler resumes there without restoring the register frame.
++ */
++void e2631_trap_probe_store(u32 addr, u32 value);
++
+ #endif /* __E2631DIAG_H */
+diff --git a/common/board_r.c b/common/board_r.c
+index bee48252..6e3b54ce 100644
+--- a/common/board_r.c
++++ b/common/board_r.c
+@@ -786,6 +786,13 @@ void board_init_r(gd_t *new_gd, ulong dest_addr)
+ 	/* .bss is cleared and gd->reloc_off is live: first checkpoint */
+ 	e2631_diag_phase("r-start");
+ 
++	/*
++	 * Arm the read-only image trap immediately: the first initcall is
++	 * where the recorder first saw the damage, and this publishes
++	 * IRQ_STACK_START_IN while .text is still writable.
++	 */
++	e2631_diag_trap_boot_arm();
++
+ 	/*
+ 	 * The pre-relocation drivers may be using memory that has now gone
+ 	 * away. Mark serial as unavailable - this will fall back to the debug
+diff --git a/include/e2631_diag.h b/include/e2631_diag.h
+index 13046883..fe823c7e 100644
+--- a/include/e2631_diag.h
++++ b/include/e2631_diag.h
+@@ -21,6 +21,7 @@ int e2631_diag_late_done(void);
+ void e2631_diag_phases_dump(void);
+ int e2631_diag_data_abort(struct pt_regs *regs);
+ void e2631_diag_resume(struct pt_regs *regs);
++int e2631_diag_trap_boot_arm(void);
+ 
+ #else
+ 
+@@ -32,6 +33,7 @@ static inline int e2631_diag_late_done(void) { return 0; }
+ static inline void e2631_diag_phases_dump(void) { }
+ static inline int e2631_diag_data_abort(struct pt_regs *regs) { return 0; }
+ static inline void e2631_diag_resume(struct pt_regs *regs) { }
++static inline int e2631_diag_trap_boot_arm(void) { return 0; }
+ 
+ #endif
+ 
+-- 
+2.56.1
+
