@@ -137,8 +137,17 @@ grep -q 'E2631_SCTLR_V' "$tmp/arm" && pass || \
 	fail "the arm path does not clear the high-vector bit"
 grep -q 'e2631_trap_ro_start = e2631_trap_image + E2631_PAGE_SIZE;' "$tmp/arm" && pass || \
 	fail "the first page is not excluded from the read-only window"
-grep -q 'gd->fdt_blob' "$tmp/arm" && pass || \
-	fail "the arm path does not keep the control device tree writable"
+grep -q 'dtb = (u32)(uintptr_t)__dtb_dt_begin + (u32)gd->reloc_off;' "$tmp/arm" && pass || \
+	fail "the arm path does not derive the relocated device tree from __dtb_dt_begin"
+grep -q 'embedded device tree %08x is outside the image' "$tmp/arm" && pass || \
+	fail "the arm path does not refuse when the embedded device tree is outside the image"
+if grep -q 'gd->fdt_blob' "$tmp/arm"; then
+	fail "the boot arm still uses gd->fdt_blob, which is the link address before initr_reloc_global_data"
+else
+	pass
+fi
+have "$U/board/zte/zxhn-e2631/e2631diag.h" 'extern u8 __dtb_dt_begin\[\];' && pass || \
+	fail "the board header does not declare __dtb_dt_begin"
 have "$DIAG" 'if (pa >= e2631_trap_ro_start && pa < e2631_trap_ro_end)' && pass || \
 	fail "e2631_trap_fill_l2() does not honour both window ends"
 

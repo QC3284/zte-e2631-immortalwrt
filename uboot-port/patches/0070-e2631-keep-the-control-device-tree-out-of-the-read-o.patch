@@ -1,0 +1,101 @@
+From 709b4a34cffbb72872461af8081841e2ac68c1b9 Mon Sep 17 00:00:00 2001
+From: e2631 tree fork <e2631@localhost>
+Date: Sat, 5 Dec 2026 00:14:00 +0800
+Subject: [PATCH] e2631: keep the control device tree out of the read-only trap
+ window (task-101)
+
+The boot arm clipped the read-only window with gd->fdt_blob, but that
+pointer still holds the link address at board_init_r() time because
+initr_reloc_global_data() has not run yet.  The clip therefore never
+applied and the window ended at image + 0x5a000 instead of the device
+tree.  On the t92g image the device tree lives at image + 0x59d70, so
+its first 0x290 bytes were mapped read-only: a bootm/booti FDT fixup
+would take the write trap and the board would reset.
+
+Derive the relocated device tree from __dtb_dt_begin and gd->reloc_off,
+refuse to arm when it falls outside the image, and end the read-only
+window at the device tree page.  t92g then maps image + 0x1000 ..
+image + 0x59000 read-only and leaves the device tree writable, which is
+what the gate checks.
+
+Signed-off-by: e2631 tree fork <e2631@localhost>
+---
+ board/zte/zxhn-e2631/e2631diag.c | 27 +++++++++++++++++----------
+ board/zte/zxhn-e2631/e2631diag.h |  7 +++++++
+ 2 files changed, 24 insertions(+), 10 deletions(-)
+
+diff --git a/board/zte/zxhn-e2631/e2631diag.c b/board/zte/zxhn-e2631/e2631diag.c
+index 7b74ab1c..6d63fc26 100644
+--- a/board/zte/zxhn-e2631/e2631diag.c
++++ b/board/zte/zxhn-e2631/e2631diag.c
+@@ -538,7 +538,7 @@ static void e2631_trap_invalidate_icache(void)
+ 
+ static int e2631_trap_arm_common(const char *why)
+ {
+-	u32 window, end, sctlr;
++	u32 window, end, sctlr, dtb;
+ 
+ 	if (e2631_trap_armed) {
+ 		printf("e2631diag: trap: already armed\n");
+@@ -573,15 +573,21 @@ static int e2631_trap_arm_common(const char *why)
+ 	 * The first page carries the exception vectors and IRQ_STACK_START_IN,
+ 	 * which relocate_vectors() and interrupt_init() patch legitimately, so
+ 	 * it stays writable.  bootm patches the control device tree, so the
+-	 * read-only window stops below it as well: in the t92g build the DTB
+-	 * sits at image+0x59a90, the window ends at image+0x59000 and the last
+-	 * text page (image+0x59000..image+0x5a000) is intentionally unwatched.
++	 * read-only window stops below it as well.  At this point
++	 * initr_reloc_global_data() has not run yet, so the FDT pointer still
++	 * holds the link address; derive the relocated blob from the
++	 * embedded-DTB symbol instead.  In the t92g build the blob lands at
++	 * image+0x59d70, the window ends at image+0x59000 and the last text
++	 * page (image+0x59000..image+0x5a000) is intentionally unwatched.
+ 	 */
+-	end = window;
+-	if (gd->fdt_blob && (u32)(uintptr_t)gd->fdt_blob > e2631_trap_image &&
+-	    (u32)(uintptr_t)gd->fdt_blob < e2631_trap_image + window)
+-		end = (u32)(uintptr_t)gd->fdt_blob - e2631_trap_image;
++	dtb = (u32)(uintptr_t)__dtb_dt_begin + (u32)gd->reloc_off;
++	if (dtb <= e2631_trap_image || dtb >= e2631_trap_image + window) {
++		printf("e2631diag: trap: embedded device tree %08x is outside the image\n",
++		       dtb);
++		return -1;
++	}
+ 
++	end = dtb - e2631_trap_image;
+ 	e2631_trap_ro_start = e2631_trap_image + E2631_PAGE_SIZE;
+ 	e2631_trap_ro_end = e2631_trap_image + (end & ~(E2631_PAGE_SIZE - 1));
+ 	if (e2631_trap_ro_start >= e2631_trap_ro_end) {
+@@ -601,8 +607,9 @@ static int e2631_trap_arm_common(const char *why)
+ 	e2631_trap_build_l1();
+ 	e2631_trap_fill_l2();
+ 
+-	printf("e2631diag: trap: %s arm, image %08x, read-only %08x..%08x\n",
+-	       why, e2631_trap_image, e2631_trap_ro_start, e2631_trap_ro_end);
++	printf("e2631diag: trap: %s arm, image %08x, dtb %08x, read-only %08x..%08x\n",
++	       why, e2631_trap_image, dtb, e2631_trap_ro_start,
++	       e2631_trap_ro_end);
+ 	printf("e2631diag: trap: probe %08x, SCTLR %08x\n",
+ 	       (u32)(uintptr_t)&e2631_trap_probe, sctlr);
+ 
+diff --git a/board/zte/zxhn-e2631/e2631diag.h b/board/zte/zxhn-e2631/e2631diag.h
+index a8c6a4ac..9435039f 100644
+--- a/board/zte/zxhn-e2631/e2631diag.h
++++ b/board/zte/zxhn-e2631/e2631diag.h
+@@ -9,6 +9,13 @@
+ 
+ #include <linux/types.h>
+ 
++/*
++ * Linker-provided embedded device tree (CONFIG_OF_EMBED).  Before
++ * initr_reloc_global_data() only gd->reloc_off turns it into the live
++ * address, so the boot arm derives the relocated blob from this symbol.
++ */
++extern u8 __dtb_dt_begin[];
++
+ /* One damaged image word: link address, expected value, value in memory. */
+ struct e2631_text_guard_hit {
+ 	u32 link;
+-- 
+2.56.1
+
