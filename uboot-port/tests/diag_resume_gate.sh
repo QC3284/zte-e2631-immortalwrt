@@ -137,8 +137,13 @@ grep -q 'E2631_SCTLR_V' "$tmp/arm" && pass || \
 	fail "the arm path does not clear the high-vector bit"
 grep -q 'e2631_trap_ro_start = e2631_trap_image + E2631_PAGE_SIZE;' "$tmp/arm" && pass || \
 	fail "the first page is not excluded from the read-only window"
-grep -q 'dtb = (u32)(uintptr_t)__dtb_dt_begin + (u32)gd->reloc_off;' "$tmp/arm" && pass || \
-	fail "the arm path does not derive the relocated device tree from __dtb_dt_begin"
+grep -q 'dtb = (u32)(uintptr_t)__dtb_dt_begin;' "$tmp/arm" && pass || \
+	fail "the arm path does not take the relocated device tree from __dtb_dt_begin"
+if grep -q '__dtb_dt_begin + (u32)gd->reloc_off' "$tmp/arm"; then
+	fail "the device tree address adds the relocation offset twice"
+else
+	pass
+fi
 grep -q 'embedded device tree %08x is outside the image' "$tmp/arm" && pass || \
 	fail "the arm path does not refuse when the embedded device tree is outside the image"
 if grep -q 'gd->fdt_blob' "$tmp/arm"; then
@@ -158,6 +163,64 @@ have "$WF" 'uboot-port/tests/diag_resume_gate.sh' && pass || \
 	fail "uboot-build.yml does not call diag_resume_gate.sh"
 have "$WF" 'diag resume gate: (PASS|SKIP)' && pass || \
 	fail "uboot-build.yml does not assert the gate output"
+
+# 8. the task-101 experiment gate (patch 0071)
+DIAG_H="$U/include/e2631_diag.h"
+BRD_F="$U/common/board_f.c"
+RESCUE="$U/board/zte/zxhn-e2631/e2631rescue.c"
+
+have "$DIAG_H" 'E2631_GATE_ADDR.*0x4ff00000u' && pass || \
+	fail "the gate word is not at 0x4ff00000"
+have "$DIAG_H" 'E2631_GATE_MAGIC.*0xe2636000u' && pass || \
+	fail "the gate magic is not 0xe2636000"
+n=0
+for bit in RELOC_SHIFT POISON ETH_ARM ETH_READY ENV_SKIP FINE ETH_CONN; do
+	have "$DIAG_H" "E2631_GATE_$bit" && n=$((n + 1))
+done
+[ "$n" -eq 7 ] && pass || fail "the gate does not define all seven bits"
+have "$DIAG" 'e2631diag: gate: magic %08x mask %08x' && pass || \
+	fail "the gate banner does not print the magic and the mask"
+block "$DIAG" 'void e2631_diag_gate_eth_quiesce' '^}' > "$tmp/quiesce"
+grep -q 'ZX_DMA_CTRL_EN' "$tmp/quiesce" && pass || \
+	fail "the quiesce path leaves the DMA engine enabled"
+grep -q 'writel(0xffffffff, base + ZX_GLB_RESET);' "$tmp/quiesce" && pass || \
+	fail "the quiesce path does not hold the GMAC block in reset"
+have "$DIAG" 'poison refused, the image is not shifted' && pass || \
+	fail "the poison does not refuse an unshifted image"
+have "$DIAG" 'E2631_POISON_PATTERN.*0xa5c3e263u' && pass || \
+	fail "the poison pattern is not the documented value"
+have "$BRD_F" 'gd->relocaddr -= E2631_GATE_RELOC_SHIFT_SIZE;' && pass || \
+	fail "board_init_f does not apply the relocation shift"
+have "$BRD_R" 'e2631_diag_gate_banner();' && pass || \
+	fail "board_init_r does not print the gate banner"
+have "$BRD_R" 'e2631_diag_gate_eth_quiesce("at boot arm")' && pass || \
+	fail "board_init_r does not quiesce the GMAC at the boot arm"
+have "$BRD_R" 'e2631_diag_gate_poison_fill();' && pass || \
+	fail "board_init_r does not lay the poison"
+have "$BRD_R" 'environment read from flash skipped (env-skip)' && pass || \
+	fail "the env-skip gate bit is not reported"
+have "$BRD_R" 'INITCALL(initr_env_gate);' && pass || \
+	fail "the environment initcall is not the gated wrapper"
+n=0
+for tag in reloc malloc console of_live; do
+	have "$BRD_R" "INITCALL(e2631_diag_scan_$tag);" && n=$((n + 1))
+done
+[ "$n" -eq 4 ] && pass || fail "the fine scans are not wired into the initcalls"
+have "$DIAG" 'sctlr %08x ttbr0 %08x relocaddr %08x' && pass || \
+	fail "the checkpoints do not print SCTLR/TTBR0/relocaddr"
+have "$DIAG" 'U_BOOT_CMD(e2631fix' && pass || \
+	fail "there is no e2631fix command"
+block "$RESCUE" 'int e2631_text_guard_repair' '^}' > "$tmp/repair"
+grep -q 'e2631_diag_trap_off();' "$tmp/repair" && pass || \
+	fail "the repair does not switch the read-only trap off first"
+grep -q 'e2631_diag_trap_arm()' "$tmp/repair" && pass || \
+	fail "the repair does not re-arm the trap"
+have "$DIAG" 'U_BOOT_CMD(e2631poison' && pass || \
+	fail "there is no e2631poison command"
+have "$RESCUE" 'e2631_diag_gate_eth_quiesce("after boot-ready")' && pass || \
+	fail "the boot-ready checkpoint does not quiesce the GMAC"
+have "$RESCUE" 'e2631_diag_gate_eth_quiesce("after the new-conn scan")' && pass || \
+	fail "the new-conn checkpoint does not quiesce the GMAC"
 
 printf 'diag resume gate: %s (%d checks)\n' \
 	"$([ "$fails" -eq 0 ] && echo PASS || echo FAIL)" "$checks"

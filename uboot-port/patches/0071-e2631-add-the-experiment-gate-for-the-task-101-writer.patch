@@ -1,0 +1,669 @@
+From a877d7c88480ba2c1172b6a77e2d5048d08e2860 Mon Sep 17 00:00:00 2001
+From: e2631 tree fork <e2631@localhost>
+Date: Sat, 5 Dec 2026 03:01:48 +0800
+Subject: [PATCH] e2631: add the experiment gate for the task-101 writer
+
+A single-bit corruption of the relocated image precedes the rescue crash and
+the writer has not been identified yet.  This adds a mask-driven gate that
+the operator programs at the flash stage prompt:
+
+  mw.l 0x4ff00000 0xE2636000
+  mw.l 0x4ff00004 <mask>
+
+  bit 0 0x01 relocate the image 8 MiB lower
+  bit 1 0x02 poison the freed slot (needs bit 0)
+  bit 2 0x04 quiesce the GMAC at boot arm
+  bit 3 0x08 quiesce the GMAC after the boot-ready scan
+  bit 4 0x10 read the default environment instead of the flash
+  bit 5 0x20 scan the text window between the early initcalls
+  bit 6 0x40 quiesce the GMAC after the new-conn scan
+
+While a mask is programmed every checkpoint prints SCTLR, TTBR0 and the
+relocation address, and the new "e2631fix" and "e2631poison" commands let
+the operator restore the damaged words and watch the freed slot from the
+prompt, which makes the idle re-damage repeatable.
+
+The patch also corrects the device tree clip of the write trap: the
+__dtb_dt_begin reference already carries R_ARM_RELATIVE, so adding
+gd->reloc_off doubled the offset and the boot arm refused with "embedded
+device tree 5806dde0 is outside the image".
+
+Signed-off-by: e2631 tree fork <e2631@localhost>
+---
+ board/zte/zxhn-e2631/e2631diag.c   | 299 ++++++++++++++++++++++++++++-
+ board/zte/zxhn-e2631/e2631diag.h   |   1 +
+ board/zte/zxhn-e2631/e2631rescue.c |  57 ++++++
+ common/board_f.c                   |  14 ++
+ common/board_r.c                   |  34 +++-
+ include/e2631_diag.h               |  47 +++++
+ 6 files changed, 446 insertions(+), 6 deletions(-)
+
+diff --git a/board/zte/zxhn-e2631/e2631diag.c b/board/zte/zxhn-e2631/e2631diag.c
+index 6d63fc26..7548f2ff 100644
+--- a/board/zte/zxhn-e2631/e2631diag.c
++++ b/board/zte/zxhn-e2631/e2631diag.c
+@@ -30,20 +30,237 @@
+ #include <command.h>
+ #include <env.h>
+ #include <linux/compiler_attributes.h>
++#include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/types.h>
+ #include <stdio.h>
+ #include <string.h>
++#include <vsprintf.h>
+ #include <asm/barriers.h>
+ #include <asm/global_data.h>
++#include <asm/io.h>
+ #include <asm/ptrace.h>
+ #include <asm/system.h>
+ #include <asm/u-boot-arm.h>
+ #include <e2631_diag.h>
+ #include "e2631diag.h"
++#include "../../../drivers/net/zx279128s_eth.h"
+ 
+ DECLARE_GLOBAL_DATA_PTR;
+ 
++/* ------------------------------------------------------------------ */
++/* experiment gate (task-101)                                         */
++/* ------------------------------------------------------------------ */
++
++/*
++ * The gate word is written by the operator at the flash stage prompt:
++ *
++ *   mw.l 0x4ff00000 0xE2636000
++ *   mw.l 0x4ff00004 <mask>
++ *
++ * DRAM survives the relocation, so the pre-relocation code in board_init_f
++ * sees the same mask as board_init_r.  Both words are read on every call
++ * instead of being cached, so the poison command and the checkpoint
++ * printer work at the prompt too.
++ */
++#define E2631_GMAC_BASE		0x92000000u
++
++static u32 e2631_gate_read(u32 idx)
++{
++	return readl((const void __iomem *)(uintptr_t)
++		     (E2631_GATE_ADDR + 4 * idx));
++}
++
++u32 e2631_diag_gate_mask(void)
++{
++	if (e2631_gate_read(0) != E2631_GATE_MAGIC)
++		return 0;
++
++	return e2631_gate_read(1);
++}
++
++int e2631_diag_gate_enabled(u32 bit)
++{
++	return (e2631_diag_gate_mask() & bit) ? 1 : 0;
++}
++
++void e2631_diag_gate_banner(void)
++{
++	u32 magic = e2631_gate_read(0);
++	u32 mask = e2631_diag_gate_mask();
++
++	if (magic != E2631_GATE_MAGIC) {
++		printf("e2631diag: gate: none (word0 %08x, magic %08x)\n",
++		       magic, (u32)E2631_GATE_MAGIC);
++		return;
++	}
++
++	printf("e2631diag: gate: magic %08x mask %08x\n", magic, mask);
++	printf("e2631diag: gate: reloc-shift %u poison %u eth-arm %u eth-ready %u env-skip %u fine %u eth-conn %u\n",
++	       !!(mask & E2631_GATE_RELOC_SHIFT),
++	       !!(mask & E2631_GATE_POISON),
++	       !!(mask & E2631_GATE_ETH_ARM),
++	       !!(mask & E2631_GATE_ETH_READY),
++	       !!(mask & E2631_GATE_ENV_SKIP),
++	       !!(mask & E2631_GATE_FINE),
++	       !!(mask & E2631_GATE_ETH_CONN));
++}
++
++/*
++ * Stop everything the previous stage may have left running in the GMAC:
++ * the CPU DMA engine, the buffer manager, the traffic manager, the MACs
++ * and the switch forwarding, then hold the whole block in reset.  The
++ * writes go to the GMAC block only; the image is not touched.
++ */
++void e2631_diag_gate_eth_quiesce(const char *why)
++{
++	void __iomem *base = (void __iomem *)(uintptr_t)E2631_GMAC_BASE;
++	void __iomem *mac;
++	u32 val;
++	int i;
++
++	val = readl(base + ZX_DMA_CTRL);
++	val &= ~ZX_DMA_CTRL_EN;
++	val |= ZX_DMA_CTRL_BIT21;
++	writel(val, base + ZX_DMA_CTRL);
++	writel(0, base + ZX_BMU_CTRL);
++	writel(0, base + ZX_TM_CTRL);
++	for (i = 0; i < ZX_NUM_PORTS; i++) {
++		mac = base + ZX_MAC_PORT(i) + ZX_MAC_CTRL;
++		writel(readl(mac) & ~ZX_MAC_CTRL_EN, mac);
++	}
++	writel(0, base + ZX_SW_FWD_CTRL);
++	writel(0, base + ZX_GLB_RESET);
++	mdelay(10);
++	writel(0xffffffff, base + ZX_GLB_RESET);
++	readl(base + ZX_GLB_RESET);
++	dsb();
++
++	printf("e2631diag: gate: ethernet quiesced (%s)\n", why);
++}
++
++/* ------------------------------------------------------------------ */
++/* DRAM poison (task-101)                                             */
++/* ------------------------------------------------------------------ */
++
++/*
++ * The flash stage relocates U-Boot at 0x4ff98000 and puts its image at
++ * 0x4ff8a000..0x4ff98000.  With the relocation shift the new image lives
++ * 8 MiB lower and that slot is free, so it can be filled with a pattern: a
++ * writer that targets the old absolute addresses changes the pattern, a
++ * writer that follows the image leaves it alone and damages the shifted
++ * copy instead.
++ */
++#define E2631_POISON_ADDR	0x4ff8a000u
++#define E2631_POISON_SIZE	0x0000e000u
++#define E2631_POISON_WORDS	(E2631_POISON_SIZE / 4)
++#define E2631_POISON_PATTERN	0xa5c3e263u
++#define E2631_POISON_SHOW	8
++
++static u32 e2631_poison_pattern = E2631_POISON_PATTERN;
++static bool e2631_poison_filled;
++
++static void e2631_poison_store(u32 i, u32 val)
++{
++	writel(val, (void __iomem *)(uintptr_t)(E2631_POISON_ADDR + i * 4));
++}
++
++static u32 e2631_poison_load(u32 i)
++{
++	return readl((const void __iomem *)(uintptr_t)
++		     (E2631_POISON_ADDR + i * 4));
++}
++
++void e2631_diag_gate_poison_fill(void)
++{
++	u32 i;
++
++	if (!e2631_diag_gate_enabled(E2631_GATE_RELOC_SHIFT)) {
++		printf("e2631diag: gate: poison refused, the image is not shifted\n");
++		return;
++	}
++
++	for (i = 0; i < E2631_POISON_WORDS; i++)
++		e2631_poison_store(i, e2631_poison_pattern);
++
++	dsb();
++	e2631_poison_filled = true;
++	printf("e2631diag: gate: poisoned %08x..%08x with %08x\n",
++	       (u32)E2631_POISON_ADDR,
++	       (u32)(E2631_POISON_ADDR + E2631_POISON_SIZE),
++	       e2631_poison_pattern);
++}
++
++void e2631_diag_gate_poison_check(const char *tag)
++{
++	u32 i, got, changed = 0, shown = 0;
++
++	if (!e2631_poison_filled)
++		return;
++
++	for (i = 0; i < E2631_POISON_WORDS; i++) {
++		got = e2631_poison_load(i);
++		if (got == e2631_poison_pattern)
++			continue;
++		changed++;
++		if (shown < E2631_POISON_SHOW) {
++			printf("e2631diag: gate: poison %s hit %08x want %08x got %08x\n",
++			       tag, (u32)(E2631_POISON_ADDR + i * 4),
++			       e2631_poison_pattern, got);
++			shown++;
++		}
++	}
++
++	printf("e2631diag: gate: poison %s: %u of %u words changed\n", tag,
++	       changed, (u32)E2631_POISON_WORDS);
++}
++
++static void e2631_diag_gate_poison_clear(void)
++{
++	u32 i;
++
++	if (!e2631_poison_filled)
++		return;
++
++	for (i = 0; i < E2631_POISON_WORDS; i++)
++		e2631_poison_store(i, 0);
++
++	dsb();
++	e2631_poison_filled = false;
++	printf("e2631diag: gate: poison cleared\n");
++}
++
++/* Extra scans between initcalls, enabled by gate bit 5. */
++int e2631_diag_gate_scan(const char *tag)
++{
++	if (!e2631_diag_gate_enabled(E2631_GATE_FINE))
++		return 0;
++
++	e2631_text_guard_scan(tag, 0);
++
++	return 0;
++}
++
++int e2631_diag_scan_reloc(void)
++{
++	return e2631_diag_gate_scan("reloc-fixup");
++}
++
++int e2631_diag_scan_malloc(void)
++{
++	return e2631_diag_gate_scan("malloc");
++}
++
++int e2631_diag_scan_console(void)
++{
++	return e2631_diag_gate_scan("console-record");
++}
++
++int e2631_diag_scan_of_live(void)
++{
++	return e2631_diag_gate_scan("of-live");
++}
++
+ /* ------------------------------------------------------------------ */
+ /* boot-phase recorder                                                */
+ /* ------------------------------------------------------------------ */
+@@ -90,6 +307,22 @@ void e2631_diag_phase(const char *tag)
+ 	if (tag)
+ 		snprintf(cp->tag, sizeof(cp->tag), "%s", tag);
+ 	e2631_diag_snapshot(cp);
++
++	/*
++	 * With a gate mask programmed every checkpoint also records the MMU
++	 * state, so a replaced translation table shows up as a ttbr0 change,
++	 * and the poison (when armed) is checked for the same reason.
++	 */
++	if (e2631_diag_gate_mask()) {
++		u32 ttbr0;
++
++		__asm__ volatile("mrc p15, 0, %0, c2, c0, 0" : "=r"(ttbr0));
++		printf("e2631diag: phase %-10s sctlr %08x ttbr0 %08x relocaddr %08x\n",
++		       cp->tag, get_cr(), ttbr0, (u32)gd->relocaddr);
++	}
++
++	if (e2631_diag_gate_enabled(E2631_GATE_POISON))
++		e2631_diag_gate_poison_check(cp->tag);
+ }
+ 
+ void e2631_diag_phases_dump(void)
+@@ -231,6 +464,62 @@ U_BOOT_CMD(e2631phase, 2, 1, do_e2631phase,
+ 	   "record a boot-phase checkpoint and dump the table",
+ 	   " [tag] - store the text damage count, then print every checkpoint\n");
+ 
++static int do_e2631fix(struct cmd_tbl *cmdtp, int flag, int argc,
++		       char *const argv[])
++{
++	int repaired;
++
++	if (argc > 1)
++		return CMD_RET_USAGE;
++
++	repaired = e2631_text_guard_repair();
++	if (repaired < 0) {
++		printf("e2631fix: text window is not repairable\n");
++		return CMD_RET_FAILURE;
++	}
++
++	printf("e2631fix: repaired %d damaged word(s), trap re-armed\n",
++	       repaired);
++
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(e2631fix, 1, 1, do_e2631fix,
++	   "restore damaged .text/.rodata words from the load copy",
++	   "        - rewrite every damaged word, re-arm the trap and print them;\n"
++	   "          wait and run e2631tcheck to see which words come back\n");
++
++static int do_e2631poison(struct cmd_tbl *cmdtp, int flag, int argc,
++			  char *const argv[])
++{
++	const char *op = (argc > 1) ? argv[1] : "check";
++
++	if (argc > 3)
++		return CMD_RET_USAGE;
++
++	if (!strcmp(op, "fill")) {
++		if (argc > 2)
++			e2631_poison_pattern = simple_strtoul(argv[2], NULL, 16);
++		e2631_diag_gate_poison_fill();
++	} else if (!strcmp(op, "check")) {
++		e2631_diag_gate_poison_check("manual");
++	} else if (!strcmp(op, "clear")) {
++		e2631_diag_gate_poison_clear();
++	} else {
++		return CMD_RET_USAGE;
++	}
++
++	return CMD_RET_SUCCESS;
++}
++
++U_BOOT_CMD(e2631poison, 3, 1, do_e2631poison,
++	   "fill, check or clear the DRAM poison over the old image slot",
++	   "        - report the words that changed since the fill\n"
++	   "e2631poison fill [pattern] - poison the 56 KiB slot (hex pattern)\n"
++	   "e2631poison clear - stop checking and zero the slot\n"
++	   "        - needs the relocation shift (gate bit 0), otherwise the\n"
++	   "          slot is the live image and the fill is refused\n");
++
+ /* ------------------------------------------------------------------ */
+ /* MMU write trap                                                     */
+ /* ------------------------------------------------------------------ */
+@@ -573,14 +862,14 @@ static int e2631_trap_arm_common(const char *why)
+ 	 * The first page carries the exception vectors and IRQ_STACK_START_IN,
+ 	 * which relocate_vectors() and interrupt_init() patch legitimately, so
+ 	 * it stays writable.  bootm patches the control device tree, so the
+-	 * read-only window stops below it as well.  At this point
+-	 * initr_reloc_global_data() has not run yet, so the FDT pointer still
+-	 * holds the link address; derive the relocated blob from the
+-	 * embedded-DTB symbol instead.  In the t92g build the blob lands at
++	 * read-only window stops below it as well.  The embedded-DTB section
++	 * symbol is an absolute address whose reference carries R_ARM_RELATIVE,
++	 * so the value read here is the relocated blob; adding the relocation
++	 * offset again would double it.  In the t92g build the blob lands at
+ 	 * image+0x59d70, the window ends at image+0x59000 and the last text
+ 	 * page (image+0x59000..image+0x5a000) is intentionally unwatched.
+ 	 */
+-	dtb = (u32)(uintptr_t)__dtb_dt_begin + (u32)gd->reloc_off;
++	dtb = (u32)(uintptr_t)__dtb_dt_begin;
+ 	if (dtb <= e2631_trap_image || dtb >= e2631_trap_image + window) {
+ 		printf("e2631diag: trap: embedded device tree %08x is outside the image\n",
+ 		       dtb);
+diff --git a/board/zte/zxhn-e2631/e2631diag.h b/board/zte/zxhn-e2631/e2631diag.h
+index 9435039f..a870cff2 100644
+--- a/board/zte/zxhn-e2631/e2631diag.h
++++ b/board/zte/zxhn-e2631/e2631diag.h
+@@ -26,6 +26,7 @@ struct e2631_text_guard_hit {
+ /* text guard, implemented in e2631rescue.c */
+ void e2631_text_guard_prepare(void);
+ int e2631_text_guard_scan(const char *phase, ulong progress);
++int e2631_text_guard_repair(void);
+ u32 e2631_text_guard_window(void);
+ int e2631_text_guard_collect(struct e2631_text_guard_hit *hits, int max);
+ int e2631_text_guard_count(void);
+diff --git a/board/zte/zxhn-e2631/e2631rescue.c b/board/zte/zxhn-e2631/e2631rescue.c
+index 77fd7044..ba588251 100644
+--- a/board/zte/zxhn-e2631/e2631rescue.c
++++ b/board/zte/zxhn-e2631/e2631rescue.c
+@@ -352,6 +352,59 @@ int e2631_text_guard_count(void)
+ 	return e2631_text_guard_collect(NULL, 0);
+ }
+ 
++/*
++ * Rewrite every damaged word of the read-back window from the load copy
++ * (task-101).  The live image is mapped read-only by the write trap, so the
++ * trap is switched off first and re-armed afterwards.  Each restored word is
++ * printed, which gives the operator a clean starting point for the idle
++ * re-damage experiment.
++ */
++int e2631_text_guard_repair(void)
++{
++	const u32 *load = (const u32 *)(uintptr_t)CONFIG_TEXT_BASE;
++	void __iomem *live = (void __iomem *)(uintptr_t)gd->relocaddr;
++	const u32 start = e2631_text_guard_link((const void *)__image_copy_start);
++	const u32 end = e2631_text_guard_link((const void *)__data_start);
++	const u32 off = (u32)gd->reloc_off;
++	u32 words, i, want, got;
++	int repaired = 0;
++
++	if (!gd || !gd->relocaddr || !gd->reloc_off)
++		return -1;
++
++	if (start != (u32)(uintptr_t)CONFIG_TEXT_BASE || end <= start)
++		return -1;
++
++	if (end - start > E2631_TEXT_GUARD_MAX)
++		return -1;
++
++	words = (end - start) / 4;
++	e2631_text_guard_prepare();
++
++	e2631_diag_trap_off();
++
++	for (i = 0; i < words; i++) {
++		if (load[i] == E2631_TEXT_GUARD_CANARY)
++			continue;
++		want = load[i];
++		if (e2631_text_guard_reloc[i / 8] & (1u << (i & 7)))
++			want += off;
++		got = readl(live + i * 4);
++		if (want == got)
++			continue;
++		writel(want, live + i * 4);
++		repaired++;
++		printf("e2631rescue: TEXT GUARD repair: link %08x %08x -> %08x\n",
++		       start + i * 4, got, want);
++	}
++
++	/* Re-arming the trap also flushes the TLB and the instruction cache. */
++	if (e2631_diag_trap_arm())
++		return -1;
++
++	return repaired;
++}
++
+ enum e2631_rescue_stage {
+ 	RESCUE_IDLE = 0,
+ 	RESCUE_ERASE,
+@@ -3318,6 +3371,8 @@ static void rescue_tcp_cb(struct mtk_tcp_cb_data *cbd)
+ 		mtk_tcp_conn_set_pdata(cbd->conn, c);
+ 		e2631_text_guard_mark = 0;
+ 		e2631_text_guard_scan("new-conn", 0);
++		if (e2631_diag_gate_enabled(E2631_GATE_ETH_CONN))
++			e2631_diag_gate_eth_quiesce("after the new-conn scan");
+ 		return;
+ 	case MTK_TCP_CB_DATA_RCVD:
+ 		if (!c)
+@@ -3673,6 +3728,8 @@ static int rescue_loop(void)
+ 		e2631_diag_trap_arm();
+ 	}
+ 	e2631_text_guard_scan("boot-ready", 0);
++	if (e2631_diag_gate_enabled(E2631_GATE_ETH_READY))
++		e2631_diag_gate_eth_quiesce("after boot-ready");
+ 	while (!ctrlc()) {
+ 		/*
+ 		 * The same address must keep reaching the wire.  If something
+diff --git a/common/board_f.c b/common/board_f.c
+index 2f26b464..6a384db1 100644
+--- a/common/board_f.c
++++ b/common/board_f.c
+@@ -49,6 +49,7 @@
+ #include <asm/io.h>
+ #include <asm/sections.h>
+ #include <dm/root.h>
++#include <e2631_diag.h>
+ #include <linux/errno.h>
+ #include <linux/log2.h>
+ #include <linux/sizes.h>
+@@ -402,6 +403,19 @@ static int setup_dest_addr(void)
+ 	int ret;
+ 
+ 	gd->relocaddr = gd->ram_top;
++
++	/*
++	 * Experiment gate (task-101): move the whole relocation window (the
++	 * image, global data, the malloc pool and the stacks all follow this
++	 * value) 8 MiB down, so the slot the flash stage used for its own
++	 * image becomes free and can be poisoned.
++	 */
++	if (e2631_diag_gate_enabled(E2631_GATE_RELOC_SHIFT)) {
++		gd->relocaddr -= E2631_GATE_RELOC_SHIFT_SIZE;
++		printf("e2631diag: gate: relocaddr moved down by 8 MiB to %08lx\n",
++		       (unsigned long)gd->relocaddr);
++	}
++
+ 	debug("Reloc addr: %08llX\n", (unsigned long long)gd->relocaddr);
+ 
+ 	ret = arch_setup_dest_addr();
+diff --git a/common/board_r.c b/common/board_r.c
+index 6e3b54ce..f392f573 100644
+--- a/common/board_r.c
++++ b/common/board_r.c
+@@ -470,6 +470,23 @@ static int initr_env(void)
+ 	return 0;
+ }
+ 
++/*
++ * Experiment gate (task-101): read the environment from the embedded
++ * default instead of the flash, so the SPI controller stays quiet during
++ * the window under test.  Everything else initr_env() does is skipped.
++ */
++static int initr_env_gate(void)
++{
++	if (e2631_diag_gate_enabled(E2631_GATE_ENV_SKIP)) {
++		printf("e2631diag: gate: environment read from flash skipped (env-skip)\n");
++		env_set_default(NULL, 0);
++		env_import_fdt();
++		return 0;
++	}
++
++	return initr_env();
++}
++
+ #ifdef CONFIG_SYS_MALLOC_BOOTPARAMS
+ static int initr_malloc_bootparams(void)
+ {
+@@ -613,20 +630,24 @@ static void initcall_run_r(void)
+ 	 */
+ #endif
+ 	INITCALL(initr_reloc_global_data);
++	INITCALL(e2631_diag_scan_reloc);
+ #if CONFIG_IS_ENABLED(SYS_INIT_RAM_LOCK) && CONFIG_IS_ENABLED(E500)
+ 	INITCALL(initr_unlock_ram_in_cache);
+ #endif
+ 	INITCALL(initr_barrier);
+ 	INITCALL(initr_malloc);
++	INITCALL(e2631_diag_scan_malloc);
+ 	INITCALL(log_init);
+ 	INITCALL(initr_bootstage); /* Needs malloc() but has its own timer */
+ #if CONFIG_IS_ENABLED(CONSOLE_RECORD)
+ 	INITCALL(console_record_init);
++	INITCALL(e2631_diag_scan_console);
+ #endif
+ #if CONFIG_IS_ENABLED(SYS_HAS_NONCACHED_MEMORY)
+ 	INITCALL(noncached_init);
+ #endif
+ 	INITCALL(initr_of_live);
++	INITCALL(e2631_diag_scan_of_live);
+ #if CONFIG_IS_ENABLED(DM)
+ 	INITCALL(initr_dm);
+ 	INITCALL(e2631_diag_phase_dm);
+@@ -712,7 +733,7 @@ static void initcall_run_r(void)
+ #if CONFIG_IS_ENABLED(PVBLOCK)
+ 	INITCALL(initr_pvblock);
+ #endif
+-	INITCALL(initr_env);
++	INITCALL(initr_env_gate);
+ 	INITCALL(e2631_diag_phase_env);
+ #if CONFIG_IS_ENABLED(SYS_MALLOC_BOOTPARAMS)
+ 	INITCALL(initr_malloc_bootparams);
+@@ -786,6 +807,17 @@ void board_init_r(gd_t *new_gd, ulong dest_addr)
+ 	/* .bss is cleared and gd->reloc_off is live: first checkpoint */
+ 	e2631_diag_phase("r-start");
+ 
++	/*
++	 * Experiment gate (task-101): report the programmed mask, stop any
++	 * engine the previous stage left running and lay the DRAM poison,
++	 * all before the first initcall and before the trap arms.
++	 */
++	e2631_diag_gate_banner();
++	if (e2631_diag_gate_enabled(E2631_GATE_ETH_ARM))
++		e2631_diag_gate_eth_quiesce("at boot arm");
++	if (e2631_diag_gate_enabled(E2631_GATE_POISON))
++		e2631_diag_gate_poison_fill();
++
+ 	/*
+ 	 * Arm the read-only image trap immediately: the first initcall is
+ 	 * where the recorder first saw the damage, and this publishes
+diff --git a/include/e2631_diag.h b/include/e2631_diag.h
+index fe823c7e..92d46d84 100644
+--- a/include/e2631_diag.h
++++ b/include/e2631_diag.h
+@@ -11,6 +11,25 @@
+ 
+ struct pt_regs;
+ 
++/*
++ * Experiment gate (task-101): the operator writes two words at
++ * E2631_GATE_ADDR from the flash stage prompt before "go", the magic and a
++ * mask.  DRAM keeps both across the relocation, so board_init_f and
++ * board_init_r see the same gate; every bit turns one instrument on.  With
++ * no magic written the mask reads as zero and the image behaves exactly
++ * like the previous build.
++ */
++#define E2631_GATE_ADDR			0x4ff00000u
++#define E2631_GATE_MAGIC		0xe2636000u
++#define E2631_GATE_RELOC_SHIFT		(1u << 0)	/* image moves 8 MiB down */
++#define E2631_GATE_POISON		(1u << 1)	/* poison the old image slot */
++#define E2631_GATE_ETH_ARM		(1u << 2)	/* stop the stale eth engines */
++#define E2631_GATE_ETH_READY		(1u << 3)	/* stop eth after boot-ready */
++#define E2631_GATE_ENV_SKIP		(1u << 4)	/* skip the flash env read */
++#define E2631_GATE_FINE			(1u << 5)	/* scan between initcalls */
++#define E2631_GATE_ETH_CONN		(1u << 6)	/* stop eth after new-conn */
++#define E2631_GATE_RELOC_SHIFT_SIZE	0x800000u
++
+ #if defined(CONFIG_TARGET_ZXHN_E2631)
+ 
+ void e2631_diag_phase(const char *tag);
+@@ -22,6 +41,20 @@ void e2631_diag_phases_dump(void);
+ int e2631_diag_data_abort(struct pt_regs *regs);
+ void e2631_diag_resume(struct pt_regs *regs);
+ int e2631_diag_trap_boot_arm(void);
++int e2631_diag_trap_arm(void);
++void e2631_diag_trap_off(void);
++
++u32 e2631_diag_gate_mask(void);
++int e2631_diag_gate_enabled(u32 bit);
++void e2631_diag_gate_banner(void);
++void e2631_diag_gate_eth_quiesce(const char *why);
++void e2631_diag_gate_poison_fill(void);
++void e2631_diag_gate_poison_check(const char *tag);
++int e2631_diag_gate_scan(const char *tag);
++int e2631_diag_scan_reloc(void);
++int e2631_diag_scan_malloc(void);
++int e2631_diag_scan_console(void);
++int e2631_diag_scan_of_live(void);
+ 
+ #else
+ 
+@@ -34,6 +67,20 @@ static inline void e2631_diag_phases_dump(void) { }
+ static inline int e2631_diag_data_abort(struct pt_regs *regs) { return 0; }
+ static inline void e2631_diag_resume(struct pt_regs *regs) { }
+ static inline int e2631_diag_trap_boot_arm(void) { return 0; }
++static inline int e2631_diag_trap_arm(void) { return 0; }
++static inline void e2631_diag_trap_off(void) { }
++
++static inline u32 e2631_diag_gate_mask(void) { return 0; }
++static inline int e2631_diag_gate_enabled(u32 bit) { return 0; }
++static inline void e2631_diag_gate_banner(void) { }
++static inline void e2631_diag_gate_eth_quiesce(const char *why) { }
++static inline void e2631_diag_gate_poison_fill(void) { }
++static inline void e2631_diag_gate_poison_check(const char *tag) { }
++static inline int e2631_diag_gate_scan(const char *tag) { return 0; }
++static inline int e2631_diag_scan_reloc(void) { return 0; }
++static inline int e2631_diag_scan_malloc(void) { return 0; }
++static inline int e2631_diag_scan_console(void) { return 0; }
++static inline int e2631_diag_scan_of_live(void) { return 0; }
+ 
+ #endif
+ 
+-- 
+2.56.1
+
