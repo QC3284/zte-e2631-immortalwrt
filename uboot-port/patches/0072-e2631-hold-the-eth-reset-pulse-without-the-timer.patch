@@ -1,0 +1,71 @@
+From 6c56f8d7f33b52c41d47da2cb8b977bed850f2fa Mon Sep 17 00:00:00 2001
+From: e2631 tree fork <e2631@localhost>
+Date: Sat, 5 Dec 2026 03:53:08 +0800
+Subject: [PATCH] e2631: hold the eth reset pulse without the timer (task-101)
+
+The experiment-gate arm path runs from board_init_r() before initr_dm()
+and initr_timer(), but the GMAC quiesce used mdelay(10) between the two
+GLB_RESET writes.  get_ticks() then called dm_timer_init(), which has no
+driver model yet, failed with -ENODEV and panicked ("Could not
+initialize timer"); do_reset() re-entered the same path on every reset,
+so gate mask 0x4 looped before the prompt in the 2026-12-05 device run.
+
+Hold the pulse with a plain nop loop instead: no timer is touched and
+the quiesce stays where the writer window is, before the first initcall.
+The flash stage carries the same gate code, so a mask inherited across a
+warm reset no longer loops there either.
+
+Signed-off-by: e2631 tree fork <e2631@localhost>
+---
+ board/zte/zxhn-e2631/e2631diag.c | 21 +++++++++++++++++++--
+ 1 file changed, 19 insertions(+), 2 deletions(-)
+
+diff --git a/board/zte/zxhn-e2631/e2631diag.c b/board/zte/zxhn-e2631/e2631diag.c
+index 0f16fb8c..029662c2 100644
+--- a/board/zte/zxhn-e2631/e2631diag.c
++++ b/board/zte/zxhn-e2631/e2631diag.c
+@@ -30,7 +30,6 @@
+ #include <command.h>
+ #include <env.h>
+ #include <linux/compiler_attributes.h>
+-#include <linux/delay.h>
+ #include <linux/kernel.h>
+ #include <linux/types.h>
+ #include <stdio.h>
+@@ -122,6 +121,24 @@ void e2631_diag_gate_banner(void)
+  * and the switch forwarding, then hold the whole block in reset.  The
+  * writes go to the GMAC block only; the image is not touched.
+  */
++/*
++ * Hold the GMAC reset pulse without the timer stack.
++ *
++ * The boot arm runs from board_init_r() before initr_dm() and initr_timer(),
++ * so gd->timer is not set yet: get_ticks() would call dm_timer_init(), fail
++ * with -ENODEV and panic ("Could not initialize timer"), and the board would
++ * reset in a loop (task-101, gate mask 0x4).  A plain nop loop is about a
++ * millisecond at the SoC core clock, far longer than the reset needs.
++ */
++static void e2631_gate_reset_settle(void)
++{
++	unsigned long i;
++
++	for (i = 0; i < 500000; i++)
++		asm volatile("nop");
++	dsb();
++}
++
+ void e2631_diag_gate_eth_quiesce(const char *why)
+ {
+ 	void __iomem *base = (void __iomem *)(uintptr_t)E2631_GMAC_BASE;
+@@ -141,7 +158,7 @@ void e2631_diag_gate_eth_quiesce(const char *why)
+ 	}
+ 	writel(0, base + ZX_SW_FWD_CTRL);
+ 	writel(0, base + ZX_GLB_RESET);
+-	mdelay(10);
++	e2631_gate_reset_settle();
+ 	writel(0xffffffff, base + ZX_GLB_RESET);
+ 	readl(base + ZX_GLB_RESET);
+ 	dsb();
+-- 
+2.56.1
+

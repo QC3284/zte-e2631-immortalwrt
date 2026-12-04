@@ -187,6 +187,19 @@ grep -q 'ZX_DMA_CTRL_EN' "$tmp/quiesce" && pass || \
 	fail "the quiesce path leaves the DMA engine enabled"
 grep -q 'writel(0xffffffff, base + ZX_GLB_RESET);' "$tmp/quiesce" && pass || \
 	fail "the quiesce path does not hold the GMAC block in reset"
+# The boot arm runs from board_init_r() before initr_timer() and initr_dm(),
+# so the arm-time path must not call a timer-based delay: get_ticks() panics
+# with -ENODEV and do_reset() loops before the prompt (task-101, mask 0x4).
+if grep -Eq 'mdelay|udelay|msleep|get_ticks' "$tmp/quiesce"; then
+	fail "the GMAC quiesce calls a timer-based delay before initr_timer()"
+else
+	pass
+fi
+grep -q 'e2631_gate_reset_settle();' "$tmp/quiesce" && pass || \
+	fail "the quiesce does not hold the reset pulse with the timer-free loop"
+block "$DIAG" 'static void e2631_gate_reset_settle' '^}' > "$tmp/settle"
+grep -q 'asm volatile("nop");' "$tmp/settle" && pass || \
+	fail "the reset settle helper does not spin on nops"
 have "$DIAG" 'poison refused, the image is not shifted' && pass || \
 	fail "the poison does not refuse an unshifted image"
 have "$DIAG" 'E2631_POISON_PATTERN.*0xa5c3e263u' && pass || \
