@@ -1,0 +1,340 @@
+From b28aa7bdcbc1d8ff699f1d7135e33a687b694d7d Mon Sep 17 00:00:00 2001
+From: e2631 tree fork <e2631@localhost>
+Date: Sat, 5 Dec 2026 09:15:31 +0800
+Subject: [PATCH] e2631: add the no-net, wide-poison and loop-entry gates
+
+The task-101 matrix left the writer ambiguous: neither the stale
+flash-stage GMAC nor the flash environment read explains the damage,
+and the fixed victims sit in the flash-stage text above the 56 KiB slot
+that the current poison covers.  This adds the gates that separate a
+bus master from a memory-side fault without another throwaway
+experiment:
+
+ - bit 7 (NO_NET) skips initr_net() and returns from rescue_loop()
+   before net_init(), so the boot stays prompt-only with zero ethernet
+   activity; gating initr_net() alone is not enough because
+   rescue_loop() brings the network up itself.  The rescue GET is
+   impossible by design under it.
+ - bit 8 (POISON_WIDE) extends the poison from 0x4ff8a000..0x4ff98000
+   to the whole old slot 0x4ff89000..0x4ffe8000, which covers the
+   addresses where the fixed victims (0x4ffac334, 0x4ffb40f0) have
+   been seen.
+ - two loop checkpoints, main (before the autoboot countdown) and cli
+   (after it, when the prompt is entered), bracket the window in which
+   the last cohort saw the flips appear.
+
+The latch that stores the mask lives in BSS, and the link-stage BSS is
+not cleared between two go runs of a DRAM-loaded image.  A mask
+latched by one boot therefore survived into the next: the last
+unshifted baseline booted 8 MiB down until its loader zeroed the image
+BSS.  board_init_f now calls e2631_diag_gate_forget() first, so every
+boot latches the mask that was actually written before go.
+
+The banner now prints no-net and poison-wide on a second line; the
+e2631poison help text documents the wide slot.  Compile-checked with
+clang for arm-linux-gnueabi (board_f.o, board_r.o, cli.o,
+e2631diag.o, e2631rescue.o); checkpatch: 0 errors, 0 warnings.
+
+Signed-off-by: e2631 tree fork <e2631@localhost>
+---
+ board/zte/zxhn-e2631/e2631diag.c   | 72 +++++++++++++++++++++++-------
+ board/zte/zxhn-e2631/e2631rescue.c |  5 +++
+ common/board_f.c                   |  3 ++
+ common/board_r.c                   | 14 +++++-
+ common/cli.c                       |  3 ++
+ include/e2631_diag.h               |  4 ++
+ 6 files changed, 83 insertions(+), 18 deletions(-)
+
+diff --git a/board/zte/zxhn-e2631/e2631diag.c b/board/zte/zxhn-e2631/e2631diag.c
+index 029662c2..b9e5de12 100644
+--- a/board/zte/zxhn-e2631/e2631diag.c
++++ b/board/zte/zxhn-e2631/e2631diag.c
+@@ -74,6 +74,20 @@ static u32 e2631_gate_read(u32 idx)
+ 		     (E2631_GATE_ADDR + 4 * idx));
+ }
+ 
++/*
++ * The latch lives in BSS, and the link-stage BSS is not cleared between
++ * two `go` runs of a DRAM-loaded image: the loader writes only the file
++ * image and the relocated BSS is zeroed elsewhere.  Without this call a
++ * mask latched by the previous boot would survive into the next one and
++ * board_init_f would take the wrong relocation decision - observed as a
++ * mask-0 boot moving the image 8 MiB down.
++ */
++void e2631_diag_gate_forget(void)
++{
++	e2631_gate_cached = 0;
++	e2631_gate_valid = false;
++}
++
+ u32 e2631_diag_gate_mask(void)
+ {
+ 	if (e2631_gate_valid)
+@@ -105,14 +119,17 @@ void e2631_diag_gate_banner(void)
+ 	}
+ 
+ 	printf("e2631diag: gate: magic %08x mask %08x\n", magic, mask);
+-	printf("e2631diag: gate: reloc-shift %u poison %u eth-arm %u eth-ready %u env-skip %u fine %u eth-conn %u\n",
++	printf("e2631diag: gate: reloc-shift %u poison %u eth-arm %u eth-ready %u\n",
+ 	       !!(mask & E2631_GATE_RELOC_SHIFT),
+ 	       !!(mask & E2631_GATE_POISON),
+ 	       !!(mask & E2631_GATE_ETH_ARM),
+-	       !!(mask & E2631_GATE_ETH_READY),
++	       !!(mask & E2631_GATE_ETH_READY));
++	printf("e2631diag: gate: env-skip %u fine %u eth-conn %u no-net %u poison-wide %u\n",
+ 	       !!(mask & E2631_GATE_ENV_SKIP),
+ 	       !!(mask & E2631_GATE_FINE),
+-	       !!(mask & E2631_GATE_ETH_CONN));
++	       !!(mask & E2631_GATE_ETH_CONN),
++	       !!(mask & E2631_GATE_NO_NET),
++	       !!(mask & E2631_GATE_POISON_WIDE));
+ }
+ 
+ /*
+@@ -176,30 +193,50 @@ void e2631_diag_gate_eth_quiesce(const char *why)
+  * 8 MiB lower and that slot is free, so it can be filled with a pattern: a
+  * writer that targets the old absolute addresses changes the pattern, a
+  * writer that follows the image leaves it alone and damages the shifted
+- * copy instead.
++ * copy instead.  The wide poison covers the whole old slot, including the
++ * flash-stage text above 0x4ff98000, where the fixed victims have been seen.
+  */
+ #define E2631_POISON_ADDR	0x4ff8a000u
+ #define E2631_POISON_SIZE	0x0000e000u
+-#define E2631_POISON_WORDS	(E2631_POISON_SIZE / 4)
++#define E2631_POISON_WIDE_ADDR	0x4ff89000u
++#define E2631_POISON_WIDE_SIZE	0x0005f000u
+ #define E2631_POISON_PATTERN	0xa5c3e263u
+ #define E2631_POISON_SHOW	8
+ 
+ static u32 e2631_poison_pattern = E2631_POISON_PATTERN;
+ static bool e2631_poison_filled;
+ 
++static u32 e2631_poison_base(void)
++{
++	if (e2631_diag_gate_enabled(E2631_GATE_POISON_WIDE))
++		return E2631_POISON_WIDE_ADDR;
++
++	return E2631_POISON_ADDR;
++}
++
++static u32 e2631_poison_size(void)
++{
++	if (e2631_diag_gate_enabled(E2631_GATE_POISON_WIDE))
++		return E2631_POISON_WIDE_SIZE;
++
++	return E2631_POISON_SIZE;
++}
++
+ static void e2631_poison_store(u32 i, u32 val)
+ {
+-	writel(val, (void __iomem *)(uintptr_t)(E2631_POISON_ADDR + i * 4));
++	writel(val, (void __iomem *)(uintptr_t)(e2631_poison_base() + i * 4));
+ }
+ 
+ static u32 e2631_poison_load(u32 i)
+ {
+ 	return readl((const void __iomem *)(uintptr_t)
+-		     (E2631_POISON_ADDR + i * 4));
++		     (e2631_poison_base() + i * 4));
+ }
+ 
+ void e2631_diag_gate_poison_fill(void)
+ {
++	u32 base = e2631_poison_base();
++	u32 words = e2631_poison_size() / 4;
+ 	u32 i;
+ 
+ 	if (!e2631_diag_gate_enabled(E2631_GATE_RELOC_SHIFT)) {
+@@ -207,49 +244,49 @@ void e2631_diag_gate_poison_fill(void)
+ 		return;
+ 	}
+ 
+-	for (i = 0; i < E2631_POISON_WORDS; i++)
++	for (i = 0; i < words; i++)
+ 		e2631_poison_store(i, e2631_poison_pattern);
+ 
+ 	dsb();
+ 	e2631_poison_filled = true;
+ 	printf("e2631diag: gate: poisoned %08x..%08x with %08x\n",
+-	       (u32)E2631_POISON_ADDR,
+-	       (u32)(E2631_POISON_ADDR + E2631_POISON_SIZE),
+-	       e2631_poison_pattern);
++	       base, base + e2631_poison_size(), e2631_poison_pattern);
+ }
+ 
+ void e2631_diag_gate_poison_check(const char *tag)
+ {
++	u32 base = e2631_poison_base();
++	u32 words = e2631_poison_size() / 4;
+ 	u32 i, got, changed = 0, shown = 0;
+ 
+ 	if (!e2631_poison_filled)
+ 		return;
+ 
+-	for (i = 0; i < E2631_POISON_WORDS; i++) {
++	for (i = 0; i < words; i++) {
+ 		got = e2631_poison_load(i);
+ 		if (got == e2631_poison_pattern)
+ 			continue;
+ 		changed++;
+ 		if (shown < E2631_POISON_SHOW) {
+ 			printf("e2631diag: gate: poison %s hit %08x want %08x got %08x\n",
+-			       tag, (u32)(E2631_POISON_ADDR + i * 4),
+-			       e2631_poison_pattern, got);
++			       tag, base + i * 4, e2631_poison_pattern, got);
+ 			shown++;
+ 		}
+ 	}
+ 
+ 	printf("e2631diag: gate: poison %s: %u of %u words changed\n", tag,
+-	       changed, (u32)E2631_POISON_WORDS);
++	       changed, words);
+ }
+ 
+ static void e2631_diag_gate_poison_clear(void)
+ {
++	u32 words = e2631_poison_size() / 4;
+ 	u32 i;
+ 
+ 	if (!e2631_poison_filled)
+ 		return;
+ 
+-	for (i = 0; i < E2631_POISON_WORDS; i++)
++	for (i = 0; i < words; i++)
+ 		e2631_poison_store(i, 0);
+ 
+ 	dsb();
+@@ -542,8 +579,9 @@ static int do_e2631poison(struct cmd_tbl *cmdtp, int flag, int argc,
+ U_BOOT_CMD(e2631poison, 3, 1, do_e2631poison,
+ 	   "fill, check or clear the DRAM poison over the old image slot",
+ 	   "        - report the words that changed since the fill\n"
+-	   "e2631poison fill [pattern] - poison the 56 KiB slot (hex pattern)\n"
++	   "e2631poison fill [pattern] - poison the old image slot (hex pattern)\n"
+ 	   "e2631poison clear - stop checking and zero the slot\n"
++	   "        - gate bit 8 extends the slot to the whole old image\n"
+ 	   "        - needs the relocation shift (gate bit 0), otherwise the\n"
+ 	   "          slot is the live image and the fill is refused\n");
+ 
+diff --git a/board/zte/zxhn-e2631/e2631rescue.c b/board/zte/zxhn-e2631/e2631rescue.c
+index ba588251..03829e2c 100644
+--- a/board/zte/zxhn-e2631/e2631rescue.c
++++ b/board/zte/zxhn-e2631/e2631rescue.c
+@@ -3634,6 +3634,11 @@ static int rescue_loop(void)
+ 	int try;
+ 	int net_ip_warn;
+ 
++	if (e2631_diag_gate_enabled(E2631_GATE_NO_NET)) {
++		printf("e2631diag: gate: rescue network skipped (no-net)\n");
++		return CMD_RET_SUCCESS;
++	}
++
+ 	printf("e2631rescue: starting lan1 at 192.168.1.1/24, DHCP pool 192.168.1.100+\n");
+ 	rescue_dhcp_load();
+ 	net_init();
+diff --git a/common/board_f.c b/common/board_f.c
+index 6a384db1..6c30cd03 100644
+--- a/common/board_f.c
++++ b/common/board_f.c
+@@ -1105,6 +1105,9 @@ void board_init_f(ulong boot_flags)
+ {
+ 	struct board_f boardf;
+ 
++	/* Drop any gate mask latched by a previous boot of this image. */
++	e2631_diag_gate_forget();
++
+ 	gd->flags = boot_flags;
+ 	gd->flags &= ~GD_FLG_HAVE_CONSOLE;
+ 	gd->boardf = &boardf;
+diff --git a/common/board_r.c b/common/board_r.c
+index f392f573..8d1cf5e6 100644
+--- a/common/board_r.c
++++ b/common/board_r.c
+@@ -524,6 +524,16 @@ static int initr_net(void)
+ #endif
+ 	return 0;
+ }
++
++static int initr_net_gate(void)
++{
++	if (e2631_diag_gate_enabled(E2631_GATE_NO_NET)) {
++		printf("e2631diag: gate: ethernet initcall skipped (no-net)\n");
++		return 0;
++	}
++
++	return initr_net();
++}
+ #endif
+ 
+ #ifdef CONFIG_POST
+@@ -589,6 +599,8 @@ static int run_main_loop(void)
+ {
+ 	int ret;
+ 
++	e2631_diag_phase("main");
++
+ #ifdef CONFIG_SANDBOX
+ 	sandbox_main_loop_init();
+ #endif
+@@ -788,7 +800,7 @@ static void initcall_run_r(void)
+ #endif
+ #if CONFIG_IS_ENABLED(NET)
+ 	WATCHDOG_RESET();
+-	INITCALL(initr_net);
++	INITCALL(initr_net_gate);
+ #endif
+ #if CONFIG_IS_ENABLED(POST)
+ 	INITCALL(initr_post);
+diff --git a/common/cli.c b/common/cli.c
+index 87ce0e4d..4a40c643 100644
+--- a/common/cli.c
++++ b/common/cli.c
+@@ -17,6 +17,7 @@
+ #include <command.h>
+ #include <console.h>
+ #include <env.h>
++#include <e2631_diag.h>
+ #include <fdtdec.h>
+ #include <hang.h>
+ #include <malloc.h>
+@@ -294,6 +295,8 @@ void cli_loop(void)
+ {
+ 	bootstage_mark(BOOTSTAGE_ID_ENTER_CLI_LOOP);
+ 
++	e2631_diag_phase("cli");
++
+ 	if (IS_ENABLED(CONFIG_CMDLINE_FLUSH_STDIN))
+ 		console_flush_stdin();
+ 
+diff --git a/include/e2631_diag.h b/include/e2631_diag.h
+index b81c9758..40f119e4 100644
+--- a/include/e2631_diag.h
++++ b/include/e2631_diag.h
+@@ -31,6 +31,8 @@ struct pt_regs;
+ #define E2631_GATE_ENV_SKIP		(1u << 4)	/* skip the flash env read */
+ #define E2631_GATE_FINE			(1u << 5)	/* scan between initcalls */
+ #define E2631_GATE_ETH_CONN		(1u << 6)	/* stop eth after new-conn */
++#define E2631_GATE_NO_NET		(1u << 7)	/* never start ethernet */
++#define E2631_GATE_POISON_WIDE		(1u << 8)	/* poison the whole slot */
+ #define E2631_GATE_RELOC_SHIFT_SIZE	0x800000u
+ 
+ #if defined(CONFIG_TARGET_ZXHN_E2631)
+@@ -47,6 +49,7 @@ int e2631_diag_trap_boot_arm(void);
+ int e2631_diag_trap_arm(void);
+ void e2631_diag_trap_off(void);
+ 
++void e2631_diag_gate_forget(void);
+ u32 e2631_diag_gate_mask(void);
+ int e2631_diag_gate_enabled(u32 bit);
+ void e2631_diag_gate_banner(void);
+@@ -73,6 +76,7 @@ static inline int e2631_diag_trap_boot_arm(void) { return 0; }
+ static inline int e2631_diag_trap_arm(void) { return 0; }
+ static inline void e2631_diag_trap_off(void) { }
+ 
++static inline void e2631_diag_gate_forget(void) {}
+ static inline u32 e2631_diag_gate_mask(void) { return 0; }
+ static inline int e2631_diag_gate_enabled(u32 bit) { return 0; }
+ static inline void e2631_diag_gate_banner(void) { }
+-- 
+2.56.1
+

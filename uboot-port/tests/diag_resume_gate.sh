@@ -237,6 +237,48 @@ have "$RESCUE" 'e2631_diag_gate_eth_quiesce("after boot-ready")' && pass || \
 have "$RESCUE" 'e2631_diag_gate_eth_quiesce("after the new-conn scan")' && pass || \
 	fail "the new-conn checkpoint does not quiesce the GMAC"
 
+# 10. the 0074 experiment gates (no-net, wide poison, loop checkpoints)
+CLI="$U/common/cli.c"
+have "$DIAG_H" 'define E2631_GATE_NO_NET.*1u << 7' && pass || \
+	fail "the no-net gate bit is not defined"
+have "$DIAG_H" 'define E2631_GATE_POISON_WIDE.*1u << 8' && pass || \
+	fail "the poison-wide gate bit is not defined"
+have "$DIAG" 'E2631_POISON_WIDE_ADDR.*0x4ff89000u' && pass || \
+	fail "the wide poison does not start at the old slot base"
+have "$DIAG" 'E2631_POISON_WIDE_SIZE.*0x0005f000u' && pass || \
+	fail "the wide poison does not span the whole slot"
+have "$DIAG" 'E2631_GATE_POISON_WIDE)' && pass || \
+	fail "the poison does not select the wide slot"
+have "$DIAG" 'no-net %u poison-wide %u' && pass || \
+	fail "the banner does not report no-net and poison-wide"
+have "$DIAG" 'gate bit 8 extends the slot to the whole old image' && pass || \
+	fail "the e2631poison help does not document the wide slot"
+have "$BRD_R" 'INITCALL(initr_net_gate);' && pass || \
+	fail "the network initcall is not the gated wrapper"
+have "$BRD_R" 'ethernet initcall skipped (no-net)' && pass || \
+	fail "the gated network initcall does not report no-net"
+have "$RESCUE" 'rescue network skipped (no-net)' && pass || \
+	fail "rescue_loop does not honour no-net"
+have "$BRD_R" 'e2631_diag_phase("main")' && pass || \
+	fail "there is no main-loop checkpoint"
+have "$CLI" 'e2631_diag_phase("cli")' && pass || \
+	fail "there is no cli-entry checkpoint"
+have "$CLI" 'include <e2631_diag.h>' && pass || \
+	fail "cli.c does not include the checkpoint header"
+have "$DIAG_H" 'void e2631_diag_gate_forget(void);' && pass || \
+	fail "the gate latch forget is not declared"
+have "$DIAG" 'void e2631_diag_gate_forget(void)' && pass || \
+	fail "the gate latch forget is not implemented"
+have "$BRD_F" 'e2631_diag_gate_forget();' && pass || \
+	fail "board_init_f does not drop the latched mask"
+if [ -n "$(grep -n 'e2631_diag_gate_forget();' "$BRD_F" 2>/dev/null)" ]; then
+	forget=$(grep -n 'e2631_diag_gate_forget();' "$BRD_F" | head -n1 | cut -d: -f1)
+	init=$(grep -n 'initcall_run_f();' "$BRD_F" | head -n1 | cut -d: -f1)
+	[ "$forget" -lt "$init" ] && pass || fail "the latch is dropped after the initcalls"
+else
+	fail "the latch is dropped after the initcalls"
+fi
+
 printf 'diag resume gate: %s (%d checks)\n' \
 	"$([ "$fails" -eq 0 ] && echo PASS || echo FAIL)" "$checks"
 [ "$fails" -eq 0 ]
