@@ -249,8 +249,10 @@ have "$DIAG" 'E2631_POISON_WIDE_SIZE.*0x0005f000u' && pass || \
 	fail "the wide poison does not span the whole slot"
 have "$DIAG" 'E2631_GATE_POISON_WIDE)' && pass || \
 	fail "the poison does not select the wide slot"
-have "$DIAG" 'no-net %u poison-wide %u' && pass || \
-	fail "the banner does not report no-net and poison-wide"
+have "$DIAG" 'no-net %u' && pass || \
+	fail "the banner does not report no-net"
+have "$DIAG" 'poison-wide %u console-silent %u' && pass || \
+	fail "the banner does not report poison-wide and console-silent"
 have "$DIAG" 'gate bit 8 extends the slot to the whole old image' && pass || \
 	fail "the e2631poison help does not document the wide slot"
 have "$BRD_R" 'INITCALL(initr_net_gate);' && pass || \
@@ -277,6 +279,26 @@ if [ -n "$(grep -n 'e2631_diag_gate_forget();' "$BRD_F" 2>/dev/null)" ]; then
 	[ "$forget" -lt "$init" ] && pass || fail "the latch is dropped after the initcalls"
 else
 	fail "the latch is dropped after the initcalls"
+fi
+
+# 11. the console-silent gate (bit 9)
+CONSOLE="$U/common/console.c"
+putc_body=$(awk '/^static void console_record_putc/{f=1} f{print; if (/^}$/) exit}' "$CONSOLE")
+puts_body=$(awk '/^static void console_record_puts/{f=1} f{print; if (/^}$/) exit}' "$CONSOLE")
+have "$DIAG_H" 'define E2631_GATE_CONSOLE_SILENT.*1u << 9' && pass || \
+	fail "the console-silent gate bit is not defined"
+have "$CONSOLE" 'include <e2631_diag.h>' && pass || \
+	fail "console.c does not include the gate header"
+printf '%s\n' "$putc_body" | grep -q 'E2631_GATE_CONSOLE_SILENT' && pass || \
+	fail "console_record_putc does not honour the console-silent gate"
+printf '%s\n' "$puts_body" | grep -q 'E2631_GATE_CONSOLE_SILENT' && pass || \
+	fail "console_record_puts does not honour the console-silent gate"
+gate_line=$(printf '%s\n' "$putc_body" | grep -n 'E2631_GATE_CONSOLE_SILENT' | head -n1 | cut -d: -f1 || true)
+record_line=$(printf '%s\n' "$putc_body" | grep -n 'GD_FLG_RECORD' | head -n1 | cut -d: -f1 || true)
+if [ -n "$gate_line" ] && [ -n "$record_line" ] && [ "$gate_line" -lt "$record_line" ]; then
+	pass
+else
+	fail "console_record_putc writes the membuf before checking the gate"
 fi
 
 printf 'diag resume gate: %s (%d checks)\n' \

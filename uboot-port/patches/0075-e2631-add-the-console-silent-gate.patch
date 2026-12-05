@@ -1,0 +1,109 @@
+From 2ead258c721c5627e124de1f474d2f2a08532168 Mon Sep 17 00:00:00 2001
+From: e2631 tree fork <e2631@localhost>
+Date: Sat, 5 Dec 2026 14:37:04 +0800
+Subject: [PATCH] e2631: add the console-silent gate for the task-101 writer
+
+The trigger for the text corruption is console output volume: a help
+plus printenv dump flips the two deterministic sha256_process words
+within a second, while crc32 runs and full-window scans stay clean.
+This adds gate bit 9 so one build can separate the two DRAM paths of
+a printed character:
+
+ - the console record buffer (gd->console_out, a 16 KiB membuf in the
+   heap), which lib/membuf.c bounds to [start, end);
+ - the UART, which the ZTE PL011 variant drives by polling FR and
+   writing DR.
+
+With bit 9 set console_record_putc() and console_record_puts() return
+before touching the membuf: the UART keeps printing, the recorder's
+DRAM writes disappear.  If the damage stops, the membuf writes are the
+trigger; if it continues, the UART MMIO traffic is.  The record buffer
+also feeds the rescue web console, so a bit 9 session shows no
+recorded output there; the serial console is unaffected.
+
+The banner moves no-net to the first bit line and prints poison-wide
+and console-silent on a new line.
+
+Compile-checked with clang for arm-linux-gnueabi (common/console.o,
+board/zte/zxhn-e2631/e2631diag.o); checkpatch: 0 errors, 0 warnings.
+
+Signed-off-by: e2631 tree fork <e2631@localhost>
+---
+ board/zte/zxhn-e2631/e2631diag.c |  8 +++++---
+ common/console.c                 | 11 +++++++++++
+ include/e2631_diag.h             |  1 +
+ 3 files changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/board/zte/zxhn-e2631/e2631diag.c b/board/zte/zxhn-e2631/e2631diag.c
+index b9e5de12..1159407f 100644
+--- a/board/zte/zxhn-e2631/e2631diag.c
++++ b/board/zte/zxhn-e2631/e2631diag.c
+@@ -124,12 +124,14 @@ void e2631_diag_gate_banner(void)
+ 	       !!(mask & E2631_GATE_POISON),
+ 	       !!(mask & E2631_GATE_ETH_ARM),
+ 	       !!(mask & E2631_GATE_ETH_READY));
+-	printf("e2631diag: gate: env-skip %u fine %u eth-conn %u no-net %u poison-wide %u\n",
++	printf("e2631diag: gate: env-skip %u fine %u eth-conn %u no-net %u\n",
+ 	       !!(mask & E2631_GATE_ENV_SKIP),
+ 	       !!(mask & E2631_GATE_FINE),
+ 	       !!(mask & E2631_GATE_ETH_CONN),
+-	       !!(mask & E2631_GATE_NO_NET),
+-	       !!(mask & E2631_GATE_POISON_WIDE));
++	       !!(mask & E2631_GATE_NO_NET));
++	printf("e2631diag: gate: poison-wide %u console-silent %u\n",
++	       !!(mask & E2631_GATE_POISON_WIDE),
++	       !!(mask & E2631_GATE_CONSOLE_SILENT));
+ }
+ 
+ /*
+diff --git a/common/console.c b/common/console.c
+index 54d12494..33de9d9c 100644
+--- a/common/console.c
++++ b/common/console.c
+@@ -10,6 +10,7 @@
+ #include <debug_uart.h>
+ #include <display_options.h>
+ #include <dm.h>
++#include <e2631_diag.h>
+ #include <env.h>
+ #include <stdarg.h>
+ #include <iomux.h>
+@@ -98,6 +99,13 @@ U_BOOT_ENV_CALLBACK(silent, on_silent);
+ /* helper function: access to gd->console_out and gd->console_in */
+ static void console_record_putc(const char c)
+ {
++	/*
++	 * Task-101: with gate bit 9 set the record buffers stay untouched
++	 * while the UART keeps printing, which tells the recorder's DRAM
++	 * writes apart from the UART MMIO traffic.
++	 */
++	if (e2631_diag_gate_enabled(E2631_GATE_CONSOLE_SILENT))
++		return;
+ 	if (!(gd->flags & GD_FLG_RECORD))
+ 		return;
+ 	if  (gd->console_out.start &&
+@@ -107,6 +115,9 @@ static void console_record_putc(const char c)
+ 
+ static void console_record_puts(const char *s)
+ {
++	/* See console_record_putc() for gate bit 9. */
++	if (e2631_diag_gate_enabled(E2631_GATE_CONSOLE_SILENT))
++		return;
+ 	if (!(gd->flags & GD_FLG_RECORD))
+ 		return;
+ 	if  (gd->console_out.start) {
+diff --git a/include/e2631_diag.h b/include/e2631_diag.h
+index 40f119e4..0ef0d68d 100644
+--- a/include/e2631_diag.h
++++ b/include/e2631_diag.h
+@@ -33,6 +33,7 @@ struct pt_regs;
+ #define E2631_GATE_ETH_CONN		(1u << 6)	/* stop eth after new-conn */
+ #define E2631_GATE_NO_NET		(1u << 7)	/* never start ethernet */
+ #define E2631_GATE_POISON_WIDE		(1u << 8)	/* poison the whole slot */
++#define E2631_GATE_CONSOLE_SILENT	(1u << 9)	/* skip the console record buffers */
+ #define E2631_GATE_RELOC_SHIFT_SIZE	0x800000u
+ 
+ #if defined(CONFIG_TARGET_ZXHN_E2631)
+-- 
+2.56.1
+
